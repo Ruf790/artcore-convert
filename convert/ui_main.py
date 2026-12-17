@@ -10,7 +10,7 @@ import os
 from PySide6.QtCore import QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QKeySequence, QPainter, QPen
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
-                               QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
+                               QDoubleSpinBox, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
                                QLineEdit, QMenu, QMenuBar, QPlainTextEdit, QProgressBar, QRadioButton, QScrollArea,
                                QSlider, QSpinBox, QSplitter, QStackedWidget, QStyle, QStyledItemDelegate, QTabBar,
                                QToolButton, QTreeWidget, QVBoxLayout, QWidget)
@@ -1748,7 +1748,7 @@ class MainUI:
         sg = QGridLayout(box)
         mode = QComboBox()
         mode.setObjectName("splitMode")
-        for key in ("off", "size", "time", "chapters"):
+        for key in ("off", "clips", "time", "size", "chapters"):
             mode.addItem(t("split_" + key), key)
         mode.setCurrentIndex(max(0, mode.findData(sp.get("mode", "off"))))
         size = QComboBox()
@@ -1772,8 +1772,22 @@ class MainUI:
             names.addItem(t("split_names_" + key), key)
         names.setCurrentIndex(max(0, names.findData(sp.get("names", "num"))))
 
+        secs = QDoubleSpinBox()                                         # 2.6: short clips
+        secs.setObjectName("splitSeconds")
+        secs.setRange(J.CLIP_MIN, J.CLIP_MAX)
+        secs.setDecimals(1)
+        secs.setSuffix(" " + t("un_sec"))
+        secs.setValue(J.clip_seconds(sp))
+        tail = QComboBox()
+        tail.setObjectName("splitTail")
+        for key in J.CLIP_TAILS:
+            tail.addItem(t("clips_tail_" + key), key)
+        tail.setCurrentIndex(max(0, tail.findData(sp.get("tail", "join"))))
+
         def enable():
             m = mode.currentData()
+            secs.setEnabled(m == "clips")
+            tail.setEnabled(m == "clips")
             size.setEnabled(m == "size")
             mins.setEnabled(m == "time")
             chn.setEnabled(m == "chapters")
@@ -1787,10 +1801,14 @@ class MainUI:
             except (ValueError, IndexError):
                 mb_v = float(sp.get("size_mb", 700) or 700)
             self._set(None, "split", {"mode": m, "size_mb": max(1, int(mb_v)), "minutes": int(mins.value()),
-                                      "chapters_n": int(chn.value()), "names": names.currentData()})
+                                      "chapters_n": int(chn.value()), "names": names.currentData(),
+                                      "seconds": secs.value(), "tail": tail.currentData(),
+                                      "folder": bool(sp.get("folder", True))})
         mode.currentIndexChanged.connect(lambda _i: upd())
         size.currentTextChanged.connect(lambda _x: upd() if mode.currentData() == "size" else None)
         mins.valueChanged.connect(lambda _x: upd() if mode.currentData() == "time" else None)
+        secs.valueChanged.connect(lambda _x: upd() if mode.currentData() == "clips" else None)
+        tail.currentIndexChanged.connect(lambda _x: upd() if mode.currentData() == "clips" else None)
         chn.valueChanged.connect(lambda _x: upd() if mode.currentData() == "chapters" else None)
         names.currentIndexChanged.connect(lambda _x: upd() if mode.currentData() == "chapters" else None)
         enable()
@@ -1803,7 +1821,11 @@ class MainUI:
         sg.addWidget(chn, 3, 1)
         sg.addWidget(QLabel(t("split_names")), 4, 0)
         sg.addWidget(names, 4, 1)
-        sg.addWidget(_hint(t("split_hint")), 5, 0, 1, 2)
+        sg.addWidget(QLabel(t("clips_len")), 5, 0)
+        sg.addWidget(secs, 5, 1)
+        sg.addWidget(QLabel(t("clips_tail")), 6, 0)
+        sg.addWidget(tail, 6, 1)
+        sg.addWidget(_hint(t("split_hint")), 7, 0, 1, 2)
         box.setEnabled(c.id != "gif")
         lay.addWidget(box)
         d = SmallDialog(c.label, body, self)

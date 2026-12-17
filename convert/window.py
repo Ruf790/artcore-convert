@@ -1006,6 +1006,9 @@ class MainWindow(MainUI, QMainWindow):
                     m.addAction(style.icon("fa6s.scale-balanced"), t("est_menu") + "…", lambda: self.estimate_dialog(j))
                 if j.info.video is not None:
                     m.addAction(style.icon("fa6s.ranking-star"), t("cmp_title") + "…", lambda: self.compare_dialog(j))
+                cl = [x for x in ed if x.info is not None and not x.info.error]
+                if j in cl:
+                    m.addAction(style.icon("fa6s.scissors"), t("clips_menu") + "…", lambda: self.clips_dialog(cl))
                 m.addAction(style.icon("fa6s.camera"), t("rel_menu") + "…", lambda: self.release_dialog(j))
             if len(jobs) == 1 and j in ed:
                 m.addAction(style.icon("fa6s.link"), t("join_add") + "…", lambda: self.join_add_dialog())
@@ -1031,6 +1034,32 @@ class MainWindow(MainUI, QMainWindow):
                 self._refresh(j)
         self._queue_changed()
 
+    def clips_dialog(self, jobs: list[J.Job]):
+        """2.6: cut the results of these tasks into short clips of N seconds."""
+        from .dialogs import ClipsDialog
+        d = ClipsDialog(jobs, self)
+        if d.exec():
+            self.apply_clips(jobs, d.values(), d.exact())
+
+    def apply_clips(self, jobs: list[J.Job], split: dict, exact: bool | None):
+        """exact: the picture encoded (a keyframe at every cut) or copied (cut at the source's keyframes);
+        None — left as it is."""
+        for j in jobs:
+            if self._busy(j):
+                continue
+            j.settings["split"] = {**(j.settings.get("split") or {}), **split}
+            if exact is not None and split.get("mode") == "clips":
+                v = j.settings.setdefault("video", {})
+                if exact and v.get("mode") == "copy":
+                    v["mode"] = "encode"
+                elif not exact:
+                    v["mode"] = "copy"
+            if j.status in ("error", "stop", "skip", "done") and j.info is not None and not j.info.error:
+                j.status, j.error, j.progress = "wait", "", 0.0
+            self._refresh(j)
+        self._load_settings()
+        self._queue_changed()
+
     def _copy_cmd(self, j: J.Job):
         if j.info is None:
             return
@@ -1047,10 +1076,13 @@ class MainWindow(MainUI, QMainWindow):
                 times = None
                 if sp.get("mode") == "size":                    # cut times are known only after encoding:
                     times = J.estimate_size_times(j, self.av)    # here from the planned bit rate
+                elif sp.get("mode") == "clips":
+                    times = J.clip_cuts(J.out_duration(j), sp)[0]
                 elif sp.get("mode") == "chapters":
                     cs = J.chapter_starts(j) or []
                     times = J.chapter_cuts([(x, "") for x in cs], sp.get("chapters_n", 1))[0]
-                cmds.append(J.split_args(j, exe, out, times))
+                if times != []:                                  # nothing to cut: no second command
+                    cmds.append(J.split_args(j, exe, out, times))
         except (RuntimeError, OSError) as e:
             self._toast(t(str(e)))
             return
@@ -2839,7 +2871,7 @@ class MainWindow(MainUI, QMainWindow):
                 return
         elif slot.stage == "split":
             if ok:
-                parts = J.split_parts(j.out)
+                parts = self._drop_rest(slot, J.split_parts(j.out, slot.split_at))
                 if parts and getattr(slot, "split_titles", None):     # 2.3: «Name_01 Chapter title»
                     named = []
                     for a, b in zip(parts, J.part_names(parts, slot.split_titles)):
@@ -2859,7 +2891,7 @@ class MainWindow(MainUI, QMainWindow):
                     j.parts = parts
                     j.out = parts[0]
             else:
-                for f in J.split_parts(j.out):                # a broken split: the whole file stays
+                for f in J.split_parts(j.out, slot.split_at):     # a broken split: the whole file stays
                     try:
                         os.remove(f)
                     except OSError:
@@ -2904,17 +2936,33 @@ class MainWindow(MainUI, QMainWindow):
         if self.running:
             QTimer.singleShot(200, self._next)
 
+    def _drop_rest(self, slot: Slot, parts: list[str]) -> list[str]:
+        """2.6: «Drop the rest»: the last clip, if it really is the short one (cut at the keyframes of a copied
+        video the clips can be fewer and longer)."""
+        sp = slot.job.settings.get("split") or {}
+        if not slot.split_drop or len(parts) != slot.split_drop or len(parts) < 2:
+            return parts
+        info = P.probe(parts[-1])
+        if info.error or info.duration >= J.clip_seconds(sp) - J.CLIP_EPS:
+            return parts
+        try:
+            os.remove(parts[-1])
+        except OSError:
+            return parts
+        return parts[:-1]
+
     def _split(self, slot: Slot):
         """1.4: the finished file into parts — by time at once, by size after reading its packets."""
         j = slot.job
         slot.stage = "split"
         sp = j.settings.get("split") or {}
         self.log.appendPlainText("✂ " + t("split_running"))
-        slot.split_titles = []
-        if sp.get("mode") not in ("size", "chapters"):
+        slot.split_titles, slot.split_at, slot.split_drop = [], time.time(), 0
+        if sp.get("mode") not in ("size", "chapters", "clips"):
             self._on_split_times(slot.n, None)
             return
         path, mb = j.out, float(sp.get("size_mb", 700) or 700)
+        clips = sp.get("mode") == "clips"
         by_ch, every = sp.get("mode") == "chapters", int(sp.get("chapters_n", 1) or 1)
 
         def work():
@@ -2922,6 +2970,13 @@ class MainWindow(MainUI, QMainWindow):
                 if by_ch:                                   # 2.3: at the chapters of the finished file
                     cuts, titles = J.chapter_cuts(J.read_chapters(ff.ffprobe() or "ffprobe", path), every)
                     slot.split_titles = titles if sp.get("names") == "title" else []
+                    self.bridge.split.emit(slot.n, cuts)
+                elif clips:                                 # 2.6: the length of the finished file itself
+                    info = P.probe(path)
+                    if info.error:
+                        raise RuntimeError(info.error)
+                    cuts, drop = J.clip_cuts(info.duration, sp)
+                    slot.split_drop = len(cuts) + 1 if drop else 0
                     self.bridge.split.emit(slot.n, cuts)
                 else:
                     self.bridge.split.emit(slot.n, J.size_times(ff.ffprobe() or "ffprobe", path, mb))
@@ -2941,6 +2996,7 @@ class MainWindow(MainUI, QMainWindow):
             self._on_finished(True, "", slot)
             return
         args = J.split_args(j, ff.ffmpeg() or "ffmpeg", j.out, times)
+        slot.split_at = time.time()
         slot.runner = slot.plain
         slot.runner.start(args, J.split_pattern(j.out), J.out_duration(j), self.cfg.get("priority", "below"),
                           cores=self._cores(slot), direct=True, kinds=["split"])

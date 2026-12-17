@@ -5,9 +5,9 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QIcon
 import os
 
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGroupBox, QHBoxLayout,
-                               QLabel, QLineEdit, QProgressBar, QPushButton, QTextBrowser, QTreeWidget,
-                               QTreeWidgetItem, QVBoxLayout, QHeaderView)
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QGroupBox,
+                               QHBoxLayout, QLabel, QLineEdit, QProgressBar, QPushButton, QRadioButton, QTextBrowser,
+                               QTreeWidget, QTreeWidgetItem, QVBoxLayout, QHeaderView, QWidget)
 
 from . import APP_TITLE, VERSION, ff, style
 from . import encoders as E
@@ -1222,3 +1222,97 @@ class SyncPointsDialog(QDialog):
         self.result_ks = (k, d)
         self.state.setText(t("sync_two_result", f"{k:.6f}", f"{d:+.3f}"))
         self.ok.setEnabled(True)
+
+
+class ClipsDialog(QDialog):
+    """2.6: the results of the chosen tasks cut into short clips: how long, what becomes of the rest at the end,
+    exactly (encoded) or fast (copied), and how many clips come out."""
+
+    def __init__(self, jobs: list, parent=None):
+        super().__init__(parent)
+        from . import job as J
+        self.jobs = jobs
+        j = jobs[0]
+        sp = j.settings.get("split") or {}
+        self.setWindowTitle(t("clips_title") + " — " + APP_TITLE)
+        self.setMinimumWidth(560)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 18, 22, 16)
+        lay.addWidget(_head(t("clips_title")))
+        lay.addWidget(_hint(j.name if len(jobs) == 1 else t("clips_files", len(jobs))))
+        self.on = QCheckBox(t("clips_on"))
+        self.on.setChecked(True)
+        lay.addWidget(self.on)
+        self.body = QWidget()
+        form = QFormLayout(self.body)
+        form.setContentsMargins(0, 4, 0, 4)
+        row = QHBoxLayout()
+        self.seconds = QDoubleSpinBox()
+        self.seconds.setRange(J.CLIP_MIN, J.CLIP_MAX)
+        self.seconds.setDecimals(1)
+        self.seconds.setSuffix(" " + t("un_sec"))
+        self.seconds.setValue(J.clip_seconds(sp))
+        row.addWidget(self.seconds, 1)
+        for s in (5, 6, 8, 10):
+            b = QPushButton(f"{s} {t('un_sec')}")
+            b.setAutoDefault(False)
+            b.clicked.connect(lambda _c=False, s=s: self.seconds.setValue(s))
+            row.addWidget(b)
+        form.addRow(t("clips_len"), row)
+        self.tail = QComboBox()
+        for key in J.CLIP_TAILS:
+            self.tail.addItem(t("clips_tail_" + key), key)
+        self.tail.setCurrentIndex(max(0, self.tail.findData(sp.get("tail", "join"))))
+        form.addRow(t("clips_tail"), self.tail)
+        self.r_exact = QRadioButton(t("clips_exact"))
+        self.r_fast = QRadioButton(t("clips_fast"))
+        fast = sp.get("mode") == "clips" and (j.settings.get("video") or {}).get("mode") == "copy"
+        (self.r_fast if fast else self.r_exact).setChecked(True)
+        how = QVBoxLayout()
+        how.addWidget(self.r_exact)
+        how.addWidget(self.r_fast)
+        self.has_video = any(x.info is not None and x.info.video is not None for x in jobs)
+        if self.has_video:
+            form.addRow(t("clips_how"), how)
+        stem = os.path.splitext(os.path.basename(j.src))[0] if len(jobs) == 1 else "…"
+        self.folder = QCheckBox(t("clips_folder", (stem if len(stem) < 34 else stem[:32] + "…") + "_clips"))
+        self.folder.setChecked(bool(sp.get("folder", True)))
+        form.addRow("", self.folder)
+        lay.addWidget(self.body)
+        self.note = _hint("")
+        lay.addWidget(self.note)
+        lay.addWidget(_buttons(self))
+        self.on.toggled.connect(self._sync)
+        self.seconds.valueChanged.connect(self._sync)
+        self.tail.currentIndexChanged.connect(self._sync)
+        self.r_exact.toggled.connect(self._sync)
+        self._sync()
+
+    def values(self) -> dict:
+        return {"mode": "clips" if self.on.isChecked() else "off", "seconds": self.seconds.value(),
+                "tail": self.tail.currentData(), "folder": self.folder.isChecked()}
+
+    def exact(self) -> bool | None:
+        return self.r_exact.isChecked() if self.has_video else None
+
+    def _sync(self, *_a):
+        from . import job as J
+        self.body.setEnabled(self.on.isChecked())
+        n, last = 0, 0.0
+        for x in self.jobs:
+            d = J.out_duration(x)
+            cuts, drop = J.clip_cuts(d, self.values())
+            n += len(cuts) + (0 if drop else 1)
+            end = cuts[-1] if drop else d
+            last = end - ((cuts[-2] if len(cuts) > 1 else 0.0) if drop else (cuts[-1] if cuts else 0.0))
+        if not self.on.isChecked():
+            text = ""
+        elif len(self.jobs) == 1 and n < 2:
+            text = t("clips_one")
+        elif self.has_video and self.r_fast.isChecked():
+            text = t("clips_count_fast", n)
+        elif len(self.jobs) == 1:
+            text = t("clips_count", n, f"{last:.1f}")
+        else:
+            text = t("clips_files", f"{len(self.jobs)} → {n}")
+        self.note.setText(text)
