@@ -578,6 +578,18 @@ def selftest_23(tmp: str, lines: list) -> None:
     lines.append(f"2.3 by chapters: {cuts} {titles} → {[os.path.basename(p) for p in J.part_names(parts, titles)]}")
     if r.returncode != 0 or len(parts) != 2:
         raise RuntimeError(f"2.3: the split by chapters gave {len(parts)} parts")
+    j3 = J.Job(src=src, settings=J.merged({"container": "mp4", "video": {"encoder": "x264", "speed": 7},
+                                           "split": {"mode": "clips", "seconds": 1, "tail": "join"}}))     # 2.6
+    j3.info = probe.probe(src)
+    whole, cuts = os.path.join(tmp, "clips26.mp4"), []
+    r = ff.run(J.build_args(j3, ff.ffmpeg(), whole, E.Available({"x264": True}), False), 60)
+    if r.returncode == 0:
+        cuts = J.clip_cuts(probe.probe(whole).duration, j3.settings["split"])[0]
+        r = ff.run(J.split_args(j3, ff.ffmpeg(), whole, cuts), 60)
+    durs = [round(probe.probe(p).duration, 2) for p in J.split_parts(whole)]
+    lines.append(f"2.6 short clips: {durs}")
+    if r.returncode != 0 or len(durs) != len(cuts) + 1 or any(abs(d - 1) > 0.15 for d in durs[:-1]):
+        raise RuntimeError(f"2.6: the short clips came out wrong: {durs} {r.stderr[-300:]}")
     lines.append(f"2.3 mkvpropedit: {propedit.find() or 'not found'}")
     from . import release                                   # 2.4: «For a release» (Qt paints the sheet)
     res = release.make(ff.ffmpeg(), probe.probe(src), {"shots": 4, "cols": 2, "sample": 1,

@@ -18,6 +18,7 @@ Per-file edits (1.1): Job.trim — pieces [[start, end], …] in seconds of the 
 thrown out instead of kept); Job.meta — {"tags": {key: value} | None, "streams": {index: {lang, title, default,
 forced}}}; Job.chapters — None = as in the source, otherwise [[start, title], …] of the result.
 1.4: video.passes 1 | 2 (two passes for bit rate / size), split {mode: off | size | time, size_mb, minutes};
+2.6: split mode «clips» — {seconds, tail: join | keep | drop, folder: bool}: short pieces of equal length;
 Job.joins — more files joined after src into one result (the trim pieces then lie on the joined timeline);
 Job.ext — external tracks [{path, kind: audio | subtitle, delay (ms), lang, title, codec, kbps, default}].
 2.0: a subtitle track burnt into the picture: Job.tracks[index]["burn"] / Job.ext[n]["burn"] = all | forced
@@ -49,7 +50,8 @@ DEFAULT_SETTINGS = {
     "lang": "",          # «Select streams»: only the audio / subtitles of this language ("" = any)
     "meta": True,
     "filters": F.defaults(),     # 1.3: the filter rows of the Streams tab (filters.py)
-    "split": {"mode": "off", "size_mb": 700, "minutes": 20, "chapters_n": 1, "names": "num"},  # 1.4 / 2.3: parts
+    "split": {"mode": "off", "size_mb": 700, "minutes": 20, "chapters_n": 1, "names": "num",   # 1.4 / 2.3: parts
+              "seconds": 5, "tail": "join", "folder": True},                                # 2.6: short clips
     "fmt": {},           # 1.5: the preset of the format (formats.py; {} = the plain container)
     "mux": dict(FM.MUX_DEFAULT),     # 1.5: the container options (Format options)
     "venc": {},          # 1.5: the advanced settings of every encoder {encoder id: {…}} (advanced.py)
@@ -804,6 +806,8 @@ def plan(job: Job) -> dict:
                 w.append("w_hdr10p_kept")
     if split_on(job) and (st.get("split") or {}).get("mode") == "chapters" and chapter_starts(job) == []:
         w.append("split_no_chapters")
+    if clips_on(job) and out["video"] and vcfg.get("mode") == "copy":         # 2.6
+        w.append("w_clips_copy")
     if not attach_ok(st) and (kept_attachments(job) or job.attach) and \
             any(s.codec in ("ass", "ssa") for s, _h in out["subs"]):          # 2.3: the fonts stay behind
         w.append("w_attach_lost")
@@ -1833,15 +1837,27 @@ def build_args(job: Job, ffmpeg: str, out_path: str, av: E.Available, hw_decode:
             sp = st.get("split") or {}
             if split_on(job) and sp.get("mode") == "time":           # 1.4: a keyframe where every part begins
                 args += ["-force_key_frames", f"expr:gte(t,n_forced*{float(sp.get('minutes', 20)) * 60:g})"]
-                if enc.vendor == "nvidia":                          # (both passes: x264 keeps pass 1's types)
-                    args += ["-forced-idr", "1"]
+            elif clips_on(job):                                      # 2.6: a keyframe where every clip begins
+                args += ["-force_key_frames", f"expr:gte(t,n_forced*{clip_seconds(sp):g})"]
             elif split_on(job) and sp.get("mode") == "chapters":    # 2.3: a keyframe at every cut
                 cs = chapter_starts(job)
                 cuts = chapter_cuts([(x, "") for x in cs], sp.get("chapters_n", 1))[0] if cs else []
                 if cuts:
                     args += ["-force_key_frames", ",".join(f"{x:.3f}" for x in cuts)]
-                    if enc.vendor == "nvidia":
-                        args += ["-forced-idr", "1"]
+            if "-force_key_frames" in args:
+                # 2.6: the GOP closed at every cut (both passes: x264 keeps pass 1's types) — in an open one
+                # (x265's CRA frames) a part loses the frames shown before its first
+                if enc.vendor == "nvidia" or enc.id == "x264":
+                    args += ["-forced-idr", "1"]
+                elif enc.vendor == "intel":
+                    args += ["-forced_idr", "1"]
+                elif enc.id == "x265":
+                    args[args.index("-x265-params") + 1] += ":open-gop=0"
+            if enc.id == "svtav1" and "-force_key_frames" in args:    # 2.6: SVT-AV1 ignores them unless told to
+                if "-svtav1-params" in args:
+                    args[args.index("-svtav1-params") + 1] += ":enable-force-key-frames=1"
+                else:
+                    args += ["-svtav1-params", "enable-force-key-frames=1"]
             if mode == "pass1":
                 break
             args += F.fps_args(job)
@@ -1984,23 +2000,60 @@ def split_on(job: Job) -> bool:
     mode = sp.get("mode", "off")
     return job.settings.get("container", "mkv") != "gif" and (
         (mode == "size" and float(sp.get("size_mb", 0) or 0) > 0) or
-        (mode == "time" and float(sp.get("minutes", 0) or 0) > 0) or mode == "chapters")
+        (mode == "time" and float(sp.get("minutes", 0) or 0) > 0) or mode in ("chapters", "clips"))
 
 
-def split_pattern(out: str) -> str:
+# ── 2.6: short clips of N seconds ──
+CLIP_MIN, CLIP_MAX = 1.0, 600.0
+CLIP_EPS = 0.25                  # a rest shorter than this is the sound's padding, never a clip of its own
+CLIP_TAILS = ("join", "keep", "drop")
+
+
+def clips_on(job: Job) -> bool:
+    return split_on(job) and (job.settings.get("split") or {}).get("mode") == "clips"
+
+
+def clip_seconds(sp: dict) -> float:
+    try:
+        v = float(sp.get("seconds", 5) or 5)
+    except (TypeError, ValueError):
+        v = 5.0
+    return min(CLIP_MAX, max(CLIP_MIN, v))
+
+
+def clip_cuts(duration: float, sp: dict) -> tuple[list[float], bool]:
+    """Where to cut a result of this length into clips → (the cuts, is the last clip a rest to delete).
+    The rest at the end: joined to the last clip (so every clip is N … 2N s long), kept as a short clip, or dropped."""
+    step = clip_seconds(sp)
+    n = int((duration + CLIP_EPS) // step)                  # whole clips
+    if n < 1:
+        return [], False
+    rest = duration - n * step
+    tail = sp.get("tail", "join")
+    cuts = [round(step * i, 3) for i in range(1, n)]
+    if rest < CLIP_EPS or tail not in ("keep", "drop"):
+        return cuts, False
+    return cuts + [round(step * n, 3)], tail == "drop"
+
+
+def split_pattern(out: str, parts: int = 0) -> str:
+    """…_01, _02; with 100 parts and more …_001, so that the names sort in order everywhere."""
     stem, ext = os.path.splitext(out)
-    return stem.replace("%", "%%") + "_%02d" + ext
+    return stem.replace("%", "%%") + f"_%0{max(2, len(str(parts)))}d" + ext
 
 
-def split_parts(out: str) -> list[str]:
+def split_parts(out: str, since: float = 0.0) -> list[str]:
+    """The parts of the result in their order; since: only those written from that time on (2.6: an earlier run
+    with shorter parts may have left more of them)."""
     stem, ext = os.path.splitext(out)
-    rx = re.compile(re.escape(os.path.basename(stem)) + r"_\d{2,}" + re.escape(ext) + "$")
+    rx = re.compile(re.escape(os.path.basename(stem)) + r"_(\d{2,})" + re.escape(ext) + "$")
     d = os.path.dirname(out) or "."
     try:
-        names = sorted(f for f in os.listdir(d) if rx.match(f))
+        names = [(int(m.group(1)), f) for f in os.listdir(d) if (m := rx.match(f))]
+        return [p for p in (os.path.join(d, f) for _n, f in sorted(names))
+                if not since or os.path.getmtime(p) >= since - 2]
     except OSError:
         return []
-    return [os.path.join(d, f) for f in names]
 
 
 def split_args(job: Job, ffmpeg: str, src: str, times: list[float] | None = None) -> list[str]:
@@ -2017,7 +2070,7 @@ def split_args(job: Job, ffmpeg: str, src: str, times: list[float] | None = None
         args += ["-segment_time", f"{float(sp.get('minutes', 20)) * 60:g}"]
     if c.fmt in ("mp4", "mov"):
         args += ["-segment_format_options", "movflags=+faststart"]
-    return args + [split_pattern(src)]
+    return args + [split_pattern(src, len(times) + 1 if times else 0)]
 
 
 def estimate_size_times(job: Job, av: E.Available) -> list[float]:
@@ -2140,6 +2193,8 @@ def out_name(job: Job, cfg: dict, taken=()) -> str:
     folder = cfg.get("out_dir") if cfg.get("out_mode") == "folder" and cfg.get("out_dir") else os.path.dirname(job.src)
     if job.out_dir:                                      # 2.0: the result folder of a watch folder
         folder = job.out_dir
+    if clips_on(job) and (job.settings.get("split") or {}).get("folder", True):     # 2.6: «Film_clips»
+        folder = os.path.join(folder, stem + "_clips")
     tpl = (cfg.get("name_template") or "").strip()
     if tpl:                                              # 1.8: «{title} ({year}) {res} {vcodec}», folders by «/»
         base = os.path.join(folder, *render_name(tpl, job).split("/"))
@@ -2153,8 +2208,10 @@ def out_name(job: Job, cfg: dict, taken=()) -> str:
         return os.path.normcase(os.path.abspath(x)) in taken
     if cfg.get("overwrite") and not used(path):
         return path
+    def there(x):                      # 2.6: the parts of an earlier run (or files named like them) count too
+        return os.path.exists(x) or (split_on(job) and bool(split_parts(x)))
     n = 2
-    while (os.path.exists(path) and not cfg.get("overwrite")) or used(path):
+    while (there(path) and not cfg.get("overwrite")) or used(path):
         path = f"{base} ({n}){ext}"
         n += 1
     return path
@@ -2220,6 +2277,8 @@ def describe(st: dict, av: E.Available | None = None, tr=None) -> str:
         bits.append(tr("split_short_size", sp["size_mb"]))
     elif sp.get("mode") == "time" and sp.get("minutes"):
         bits.append(tr("split_short_time", sp["minutes"]))
+    elif sp.get("mode") == "clips":
+        bits.append(tr("split_short_clips", f"{clip_seconds(sp):g}"))
     elif sp.get("mode") == "chapters":
         bits.append(tr("split_short_chap", int(sp.get("chapters_n", 1) or 1)))
     return " · ".join(bits)

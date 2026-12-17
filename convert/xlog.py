@@ -404,6 +404,8 @@ def build(j, J, lines: list[str], kinds: list[tuple[str, float]], *, started: fl
     sp = st.get("split") or {}
     if sp.get("mode") in ("size", "time"):
         L.append(f"Split:         by {'size: %s MB' % sp.get('size_mb') if sp['mode'] == 'size' else 'time: %s min' % sp.get('minutes')}")
+    elif sp.get("mode") == "clips":
+        L.append(f"Split:         clips of {J.clip_seconds(sp):g} s, the rest: {sp.get('tail', 'join')}")
     L.append(LINE)
     try:
         pl = J.plan(j)

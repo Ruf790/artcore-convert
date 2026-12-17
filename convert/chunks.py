@@ -57,6 +57,8 @@ def why_not(job: J.Job, av: E.Available | None) -> str:
         return "chk_no_video"
     if job.joins:
         return "chk_joins"
+    if J.clips_on(job):                                   # 2.6: the keyframes of the clips are set in one run
+        return "chk_why_clips"
     if av is not None and J.two_pass(job, enc, av):
         return "chk_two_pass"
     if J.needs_vidstab(job):

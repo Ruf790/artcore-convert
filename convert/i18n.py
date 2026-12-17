@@ -910,8 +910,10 @@ STRINGS = {
     "split_off":      ("Не разбивать", "Do not split"),
     "split_size":     ("По размеру", "By size"),
     "split_time":     ("По времени", "By time"),
-    "split_hint":     ("Части режутся по ключевым кадрам без перекодирования: Имя_01, Имя_02 …",
-                       "The parts are cut at keyframes without re-encoding: Name_01, Name_02 …"),
+    "split_hint":     ("Части режутся по ключевым кадрам без перекодирования: Имя_01, Имя_02 … "
+                       "Короткие клипы — в папке «Имя_clips».",
+                       "The parts are cut at keyframes without re-encoding: Name_01, Name_02 … "
+                       "Short clips go into the folder «Name_clips»."),
     "split_short_size": ("части по {} MB", "parts of {} MB"),
     "split_short_time": ("части по {} мин", "parts of {} min"),
     "split_running":  ("разбиение на части", "splitting into parts"),
@@ -1257,6 +1259,33 @@ STRINGS = {
                        "The core alone: the compatible part (DTS 5.1 up to 1.5 Mbit/s, AC3) any receiver plays. "
                        "Cut out without re-encoding."),
     "demux_empty":    ("пустые, удалены: {0}", "came out empty, deleted: {0}"),
+    # ── 2.6: short clips ─────────────────────────────────────
+    "split_clips":    ("Короткие клипы (секунды)", "Short clips (seconds)"),
+    "split_short_clips": ("клипы по {} с", "clips of {} s"),
+    "un_sec":         ("с", "s"),
+    "clips_menu":     ("Нарезать на короткие клипы", "Cut into short clips"),
+    "clips_title":    ("Нарезка на короткие клипы", "Cut into short clips"),
+    "clips_on":       ("Нарезать результат на клипы", "Cut the result into clips"),
+    "clips_len":      ("Длина клипа", "Clip length"),
+    "clips_tail":     ("Остаток в конце", "The rest at the end"),
+    "clips_tail_join": ("Присоединить к последнему клипу", "Join it to the last clip"),
+    "clips_tail_keep": ("Оставить коротким клипом", "Keep it as a short clip"),
+    "clips_tail_drop": ("Выбросить", "Drop it"),
+    "clips_how":      ("Как резать", "How to cut"),
+    "clips_exact":    ("Точно по секундам (с перекодированием)", "Exactly at the seconds (encodes the video)"),
+    "clips_fast":     ("Быстро, без перекодирования (длина клипов плавает)",
+                       "Fast, no encoding (the clip length varies)"),
+    "clips_folder":   ("Складывать клипы в отдельную папку «{0}»", "Put the clips into a folder of their own, «{0}»"),
+    "clips_count":    ("Получится клипов: {0} (последний — {1} с)", "Clips: {0} (the last one is {1} s)"),
+    "clips_count_fast": ("Получится клипов: примерно {0}, зависит от ключевых кадров исходника",
+                         "Clips: about {0}, depending on the source's keyframes"),
+    "clips_one":      ("Видео короче двух клипов — резать нечего", "The video is too short to cut"),
+    "clips_files":    ("Файлов: {0}", "Files: {0}"),
+    "w_clips_copy":   ("Без перекодирования клипы режутся по ключевым кадрам: длина будет неточной. Для точных секунд "
+                       "включите кодирование видео.",
+                       "Without encoding the clips are cut at keyframes: their length won't be exact. Turn video "
+                       "encoding on for exact seconds."),
+    "chk_why_clips":  ("результат нарезается на короткие клипы", "the result is cut into short clips"),
     # ── 2.5.2: «Open in ArtCore Sound» ───────────────────────
     "snd_open_src":   ("Открыть исходник в ArtCore Sound", "Open the source in ArtCore Sound"),
     "snd_open_out":   ("Открыть результат в ArtCore Sound", "Open the result in ArtCore Sound"),
