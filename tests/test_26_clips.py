@@ -66,6 +66,18 @@ def test_exact_with_every_encoder(film, tmp_path, enc, cont):
     assert all(abs(x - 3 * 24000 / 1001) <= 1.1 for x in n[:4]), n   # 3 s each, to the frame
 
 
+@pytest.mark.parametrize("sp", [{"mode": "clips", "seconds": 3}, {"mode": "time", "minutes": 0.05}])
+def test_x265_closes_the_gop_at_every_cut(film, tmp_path, sp):
+    """An IDR frame, not a CRA: the frames shown before a CRA are lost at the start of a part."""
+    out = str(tmp_path / "a.mkv")
+    j = _job(film, sp, video={"encoder": "x265", "speed": 7})
+    subprocess.run(J.build_args(j, "ffmpeg", out, AV, False), capture_output=True, check=True)
+    r = subprocess.run(["ffmpeg", "-hide_banner", "-v", "verbose", "-i", out, "-map", "0:v", "-c", "copy", "-bsf:v",
+                        "trace_headers", "-f", "null", "-"], capture_output=True, text=True)
+    kinds = [ln.split()[-1] for ln in r.stderr.splitlines() if "nal_unit_type" in ln]
+    assert "21" not in kinds and sum(k in ("19", "20") for k in kinds) == 5, kinds
+
+
 def test_names_and_folder(film, tmp_path):
     j = _job(film, {"seconds": 5})
     cfg = {"out_mode": "folder", "out_dir": str(tmp_path), "out_suffix": ""}

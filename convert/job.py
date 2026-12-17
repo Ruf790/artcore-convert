@@ -1837,19 +1837,22 @@ def build_args(job: Job, ffmpeg: str, out_path: str, av: E.Available, hw_decode:
             sp = st.get("split") or {}
             if split_on(job) and sp.get("mode") == "time":           # 1.4: a keyframe where every part begins
                 args += ["-force_key_frames", f"expr:gte(t,n_forced*{float(sp.get('minutes', 20)) * 60:g})"]
-                if enc.vendor == "nvidia":                          # (both passes: x264 keeps pass 1's types)
-                    args += ["-forced-idr", "1"]
             elif clips_on(job):                                      # 2.6: a keyframe where every clip begins
                 args += ["-force_key_frames", f"expr:gte(t,n_forced*{clip_seconds(sp):g})"]
-                if enc.vendor == "nvidia":
-                    args += ["-forced-idr", "1"]
             elif split_on(job) and sp.get("mode") == "chapters":    # 2.3: a keyframe at every cut
                 cs = chapter_starts(job)
                 cuts = chapter_cuts([(x, "") for x in cs], sp.get("chapters_n", 1))[0] if cs else []
                 if cuts:
                     args += ["-force_key_frames", ",".join(f"{x:.3f}" for x in cuts)]
-                    if enc.vendor == "nvidia":
-                        args += ["-forced-idr", "1"]
+            if "-force_key_frames" in args:
+                # 2.6: the GOP closed at every cut (both passes: x264 keeps pass 1's types) — in an open one
+                # (x265's CRA frames) a part loses the frames shown before its first
+                if enc.vendor == "nvidia" or enc.id == "x264":
+                    args += ["-forced-idr", "1"]
+                elif enc.vendor == "intel":
+                    args += ["-forced_idr", "1"]
+                elif enc.id == "x265":
+                    args[args.index("-x265-params") + 1] += ":open-gop=0"
             if enc.id == "svtav1" and "-force_key_frames" in args:    # 2.6: SVT-AV1 ignores them unless told to
                 if "-svtav1-params" in args:
                     args[args.index("-svtav1-params") + 1] += ":enable-force-key-frames=1"
