@@ -1,6 +1,7 @@
 """2.5.2: «Open in ArtCore Sound» — finding ArtCoreSound.exe, starting it with the file, the task menu, the
 «not found» question."""
 import os
+from types import SimpleNamespace
 
 from convert import soundlink
 from test_19 import clips  # noqa: F401 — the fixture
@@ -56,7 +57,7 @@ def test_open_files_starts_it_with_the_paths(tmp_path, monkeypatch):
     class P:
         def __init__(self, args, **kw):
             started.append((args, kw.get("cwd")))
-    monkeypatch.setattr(soundlink.subprocess, "Popen", P)
+    monkeypatch.setattr(soundlink, "subprocess", SimpleNamespace(Popen=P))
     assert soundlink.open_files(["a.mkv", str(tmp_path / "b.flac")])
     args, cwd = started[0]
     assert args[0] == os.path.abspath(exe) and cwd == os.path.dirname(os.path.abspath(exe))
@@ -74,7 +75,8 @@ def test_task_menu_and_not_found(qapp, clips, data_dir, monkeypatch, tmp_path):
     assert "Открыть исходник в ArtCore Sound" in acts
     assert "Открыть результат в ArtCore Sound" not in acts              # not encoded yet
     started = []
-    monkeypatch.setattr(soundlink.subprocess, "Popen", lambda args, **kw: started.append(args))
+    # only soundlink's own name: Popen of the module itself would catch the ffmpeg of the waveform thread too
+    monkeypatch.setattr(soundlink, "subprocess", SimpleNamespace(Popen=lambda args, **kw: started.append(args)))
     # not installed: the question; «Locate…» → a file that is not it, then the right one (kept in the settings)
     monkeypatch.setenv("ARTCORE_SOUND_EXE", str(tmp_path / "none.exe"))
     monkeypatch.setattr(soundlink, "candidates", lambda cfg=None: [(cfg or {}).get("sound_exe") or ""])
