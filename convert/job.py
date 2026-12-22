@@ -545,10 +545,10 @@ def out_chapters(job: Job) -> list[tuple[float, float, str]] | None:
     elif job.joins and job.info and job.settings.get("meta", True):        # 1.4: a chapter per joined file
         starts, pos, last = [], 0.0, None
         files = sources(job)
-        for k, a, b in pieces(job):
-            if k != last:
-                starts.append((pos, os.path.splitext(os.path.basename(files[k][0]))[0]))
-                last = k
+        for no, a, b in pieces(job):
+            if no != last:
+                starts.append((pos, os.path.splitext(os.path.basename(files[no][0]))[0]))
+                last = no
             pos += b - a
     elif (segs or k != 1.0) and job.info and job.info.chapter_list and job.settings.get("meta", True):
         starts = []

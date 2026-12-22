@@ -253,6 +253,18 @@ def test_speed_in_chunks(d, av, tmp_path):
         assert max(abs(a - b) for a, b in zip(n_all, whole)) <= 2, (k, mode)
 
 
+@pytest.mark.parametrize("k", [1.0, 2.0])
+def test_chapters_of_joined_files(d, k):
+    """Three films in one: a chapter each, at the times of the result."""
+    src = os.path.join(d, "film.mkv")
+    j = job(src, **spd(k))
+    j.joins = [src, src]
+    j.infos[src] = j.info
+    n = j.info.duration
+    assert [c[0] for c in J.out_chapters(j)] == pytest.approx([0, n / k, 2 * n / k], abs=0.01)
+    assert J.out_chapters(j)[-1][1] == pytest.approx(3 * n / k, abs=0.01)
+
+
 def test_speed_length_settings(d):
     """The format's longest result, the size and the split count the result's own seconds."""
     j = job(os.path.join(d, "film.mkv"), **spd(2.0))
