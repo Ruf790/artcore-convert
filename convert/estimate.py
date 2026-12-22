@@ -14,6 +14,7 @@ from PySide6.QtCore import QObject, Signal
 from . import ff
 from . import filters as F
 from . import job as J
+from . import rate as RT
 from .chunks import chunk_job
 
 SAMPLES = 6
@@ -101,7 +102,7 @@ class Estimator(QObject):
                     err = (getattr(r, "stderr", "") or "").strip().splitlines()
                     raise RuntimeError(err[-1] if err else "ffmpeg")
                 got += os.path.getsize(out)
-                secs += b - a
+                secs += (b - a) / RT.factor(k)             # seconds of the result
                 if tick:
                     tick()
         finally:

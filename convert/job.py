@@ -22,7 +22,8 @@ forced}}}; Job.chapters — None = as in the source, otherwise [[start, title], 
 Job.joins — more files joined after src into one result (the trim pieces then lie on the joined timeline);
 Job.ext — external tracks [{path, kind: audio | subtitle, delay (ms), lang, title, codec, kbps, default}].
 2.0: a subtitle track burnt into the picture: Job.tracks[index]["burn"] / Job.ext[n]["burn"] = all | forced
-(hardsub.py); settings["hardsub"] — the look of text subtitles; audio "downmix" — the 5.1 / 7.1 → 2.0 matrix."""
+(hardsub.py); 2.7: filters.speed — the result faster or slower (rate.py); Job.images — the source is a list of
+pictures (images.py); settings["hardsub"] — the look of text subtitles; audio "downmix" — the 5.1 / 7.1 → 2.0 matrix."""
 from __future__ import annotations
 
 import copy
@@ -38,6 +39,7 @@ from . import encoders as E
 from . import filters as F
 from . import formats as FM
 from . import hardsub as HS
+from . import rate as RT
 from .probe import MediaInfo, Stream
 
 DEFAULT_SETTINGS = {
@@ -172,6 +174,8 @@ class Job:
     out_dir: str = ""                               # 2.0: a watch folder's result folder (the name as usual)
     origin: str = ""                                # 2.0: "watch" — came from a watch folder
     attach: list = field(default_factory=list)      # 2.3: files attached to the result (fonts …): [path, …]
+    scan: dict | None = None                        # 2.7: interlaced? — what the frames show (filters.detect_interlace)
+    images: dict = field(default_factory=dict)      # 2.7: made of pictures: {n, fps, mixed, alpha} (images.py)
 
     def to_dict(self) -> dict:
         return {"src": self.src, "settings": self.settings, "preset": self.preset, "tracks": self.tracks,
@@ -182,7 +186,7 @@ class Job:
                 "joins": list(self.joins), "ext": [dict(e) for e in self.ext],
                 "metrics": dict(self.metrics) if self.status == "done" else {},
                 "parts": list(self.parts) if self.status == "done" else [],
-                "out_dir": self.out_dir, "origin": self.origin, "attach": list(self.attach)}
+                "out_dir": self.out_dir, "origin": self.origin, "attach": list(self.attach), "scan": self.scan, "images": dict(self.images)}
 
     @classmethod
     def from_dict(cls, d: dict) -> "Job":
@@ -203,6 +207,8 @@ class Job:
         j.attach = [str(x) for x in (d.get("attach") or []) if isinstance(x, str) and x]
         j.metrics = {k: float(v) for k, v in (d.get("metrics") or {}).items() if isinstance(v, (int, float))}
         j.parts = [str(x) for x in (d.get("parts") or []) if isinstance(x, str)]
+        j.scan = d.get("scan") if isinstance(d.get("scan"), dict) else None
+        j.images = d.get("images") if isinstance(d.get("images"), dict) else {}
         j.out_dir = str(d.get("out_dir") or "")
         j.origin = str(d.get("origin") or "")
         j.status = d.get("status", "wait")
@@ -214,6 +220,8 @@ class Job:
 
     @property
     def name(self) -> str:
+        if self.images:                                     # 2.7: the list the pictures are read through
+            return os.path.splitext(os.path.basename(self.src))[0]
         return os.path.basename(self.src)
 
     def track(self, s: Stream) -> dict:
@@ -233,6 +241,8 @@ class Job:
                 out[k] = t[k]
         if ext_no(s) is not None:
             out["delay"] = 0                                # its delay moves the input (ext_delay), no filter
+        if RT.on(self) and RT.sound(self) != "off":             # 2.7: faster / slower with the picture
+            out["speed_k"], out["speed_a"] = RT.factor(self), RT.sound(self)
         cap = int(FM.of(self.settings).get("a_maxch", 0) or 0)          # 1.5: the format's most channels
         if cap:
             want = F.layout_channels(out.get("channels", "keep"), s.channels or 2, 8)
@@ -352,6 +362,8 @@ def ffconcat_entries(path: str) -> list[tuple[str, float | None, float | None]]:
 
 def preview_src(job: Job) -> str:
     """What mpv plays on the Trim tab: src, or the joined files one after another (an EDL)."""
+    if job.images and not job.joins:                                  # 2.7: a list of pictures (mf-fps: their rate)
+        return "mf://@" + job.images.get("list", "").replace("\\", "/")
     if not job.joins and job.src.lower().endswith(".ffconcat"):       # 1.8: a disc title as an mpv EDL
         parts = []
         for p, a, b in ffconcat_entries(job.src):
@@ -438,6 +450,7 @@ def segments(job: Job) -> list[tuple[float, float]]:
         joined = keep
     out = [(round(a, 3), round(b, 3)) for a, b in joined if b - a > 0.04]
     most = float(FM.of(job.settings).get("dur", 0) or 0)           # 1.5: the format's longest result
+    most *= RT.factor(job)                                         # 2.7: seconds of the source for that much result
     if most > 0 and dur > 0:
         pcs2 = out or [(0.0, round(dur, 3))]
         held, left = [], most
@@ -489,6 +502,18 @@ def match_stream(job: Job, k: int, s: Stream) -> Stream | None:
 
 
 def out_duration(job: Job) -> float:
+    """The length of the result."""
+    return cut_duration(job) / RT.factor(job)
+
+
+def map_out(job: Job, t: float) -> float | None:
+    """2.7: a moment of the source → the same moment of the result: cut, then faster or slower."""
+    at = map_time(segments(job), t)
+    return None if at is None else at / RT.factor(job)
+
+
+def cut_duration(job: Job) -> float:
+    """The pieces of the trim put together, before the speed is changed (the time of Job.chapters)."""
     pcs = pieces(job)
     if pcs:
         return sum(b - a for _k, a, b in pcs)
@@ -513,7 +538,7 @@ def map_time(segs: list[tuple[float, float]], t: float) -> float | None:
 def out_chapters(job: Job) -> list[tuple[float, float, str]] | None:
     """The chapters of the result when we write them ourselves (edited, or the source's moved by the trim);
     None = ffmpeg copies the source's (or drops them, if metadata is off)."""
-    dur = out_duration(job)
+    dur, k = cut_duration(job), RT.factor(job)
     segs = segments(job)
     if job.chapters is not None:
         starts = sorted((max(0.0, float(a)), str(t)) for a, t in job.chapters)
@@ -525,7 +550,7 @@ def out_chapters(job: Job) -> list[tuple[float, float, str]] | None:
                 starts.append((pos, os.path.splitext(os.path.basename(files[k][0]))[0]))
                 last = k
             pos += b - a
-    elif segs and job.info and job.info.chapter_list and job.settings.get("meta", True):
+    elif (segs or k != 1.0) and job.info and job.info.chapter_list and job.settings.get("meta", True):
         starts = []
         for a, _b, title in job.info.chapter_list:
             m = map_time(segs, a)
@@ -542,7 +567,7 @@ def out_chapters(job: Job) -> list[tuple[float, float, str]] | None:
             continue
         seen.add(key)
         uniq.append((a, t))
-    return [(a, (uniq[i + 1][0] if i + 1 < len(uniq) else max(dur, a + 1)), t) for i, (a, t) in enumerate(uniq)]
+    return [(a / k, (uniq[i + 1][0] if i + 1 < len(uniq) else max(dur, a + 1)) / k, t) for i, (a, t) in enumerate(uniq)]
 
 
 def _ffesc(s: str) -> str:
@@ -668,14 +693,20 @@ def plan(job: Job) -> dict:
         audios = [s for s in audios if (s.lang or "").lower() == lang] or audios[:1]
     if a_cfg.get("tracks") == "first":
         audios = audios[:1]
-    if c.audio is not None and not c.audio:                       # GIF: no sound
+    mute = RT.sound(job) == "off"                                 # 2.7: another speed without the sound
+    if (c.audio is not None and not c.audio) or mute:             # GIF: no sound
         audios = []
+    if RT.on(job) and out["video"] and vcfg.get("mode") == "copy" and c.id == "avi":
+        w.append("w_speed_avi")
+    if out["video"] and vcfg.get("mode") not in ("copy", "none") and RT.special(job) and RT.how(job) == "flow" and \
+            v[0].bits > 8:
+        w.append("w_flow_8bit")
     adef = FM.audio_default(st, c)                                # 1.5: the format's first codec
 
     def takes(name: str) -> bool:
         return c.takes_audio(name) and FM.takes_audio(st, name)
     for s in info.of("audio"):
-        if c.audio is not None and not c.audio:
+        if (c.audio is not None and not c.audio) or mute:
             break
         t = job.track(s)
         if not t.get("keep", s in audios):
@@ -710,7 +741,7 @@ def plan(job: Job) -> dict:
     # 1.4: external sound — after the source's own tracks; cut / joined: trimmed by filters, so encoded
     segs = segments(job)
     for n, s in ext_streams(job):
-        if job.ext[n].get("kind") != "audio" or (c.audio is not None and not c.audio):
+        if job.ext[n].get("kind") != "audio" or (c.audio is not None and not c.audio) or mute:
             continue
         if c.one_audio and out["audio"]:
             w.append("w_one_audio")
@@ -768,6 +799,9 @@ def plan(job: Job) -> dict:
             continue
         if sub_timed(job, s) and not sync_ok(job):
             w.append("w_sync_ignored")
+        if RT.on(job) and not sync_ok(job) and c.subs != "any":   # 2.7: only copied ones can get new times here
+            w.append("w_speed_subs")
+            continue
         if c.subs == "any":
             out["subs"].append((s, "copy"))
         elif s.codec in E.TEXT_SUBS:
@@ -859,11 +893,12 @@ def attach_args(job: Job, src_in: int | None) -> list[str]:
 # ── 2.3: the result in parts by chapters ───────────────────────
 def chapter_starts(job: Job) -> list[float] | None:
     """The chapter starts of the result as far as they are known before encoding (None: not known)."""
+    k = RT.factor(job)
     if job.chapters is not None:
-        return [float(c[0]) for c in job.chapters]
+        return [float(c[0]) / k for c in job.chapters]
     if job.info is None or job.info.error or segments(job) or job.joins:
         return None
-    return [float(a) for a, _b, _t in job.info.chapter_list]
+    return [float(a) / k for a, _b, _t in job.info.chapter_list]
 
 
 def chapter_cuts(chaps: list[tuple[float, str]], every: int) -> tuple[list[float], list[str]]:
@@ -931,13 +966,15 @@ def video_chain(job: Job, enc: E.VEnc | None = None, transforms: str = "", detec
     two-pass stabilisation — the chain up to vidstabdetect."""
     gif = enc is not None and enc.id == "gif"
     bits = out_bits(job, enc)
-    out = F.interlace_filters(job) + F.delogo_filter(job) + F.crop_filter(job) + F.tonemap_filters(job, enc, bits)
+    from . import images as IM
+    out = IM.source_filters(job) + F.interlace_filters(job) + F.delogo_filter(job) + F.crop_filter(job) + F.tonemap_filters(job, enc, bits)
     out += F.rotate_filters(job)
     if detect:
         return out + F.deshake_filters(job, transforms, detect=True)
     out += F.deshake_filters(job, transforms) + F.denoise_filters(job)
     out += scale_filters(job, enc)
-    out += F.pad_filter(job) + F.aspect_filter(job) + F.color_filters(job) + F.sharpen_filter(job)
+    out += F.pad_filter(job) + F.aspect_filter(job) + F.color_filters(job) + F.rgb_filters(job, enc, bits)
+    out += F.sharpen_filter(job)
     out += F.grain_filter(job) + F.fps_filters(job, enc)
     if HS.active(job) is not None:
         out.append(SUBS)
@@ -1254,7 +1291,7 @@ def dyn_hdr(job: Job, enc: E.VEnc | None, bits: int) -> dict:
             why = "w_hdr10p_enc"
         elif segments(job) or job.joins:
             why = "w_hdr10p_cut"
-        elif F.fps_on(job):
+        elif F.fps_on(job) or (RT.on(job) and RT.mode(job) != "pts"):
             why = "w_hdr10p_fps"
         elif not hdr10p_tool():
             why = "w_hdr10p_tool"
@@ -1552,19 +1589,24 @@ def two_points(s1: float, r1: float, s2: float, r2: float) -> tuple[float, float
     return k, r1 - k * s1
 
 
-def timed_input(path: str, k: float, d: float, segs) -> list[str]:
+def timed_input(path: str, k: float, d: float, segs, speed: float = 1.0) -> list[str]:
     """-i of a subtitle file / the source again with its own time: ffmpeg makes it (t + itsoffset) · itsscale,
-    -ss counts in the file's own time. Output time = k·t + d − (the piece's start)."""
+    -ss counts in the file's own time. Output time = (k·t + d − (the piece's start)) / speed."""
     a = segs[0][0] if segs else 0.0
     start = (a - d) / k                                   # the subtitles' time that lands at 0 of the result
-    opt = ["-itsscale", f"{k:.9f}"] if abs(k - 1) > 1e-7 else []
+    opt = ["-itsscale", f"{k / speed:.9f}"] if abs(k / speed - 1) > 1e-7 else []
     if start > 0.0005:
         opt += ["-ss", f"{start:.3f}"]
     elif start < -0.0005:
         opt += ["-itsoffset", f"{-start:.3f}"]
     if segs:
         opt += ["-t", f"{(segs[0][1] - segs[0][0]) / k:.3f}"]
-    return opt + ["-i", path]
+    return opt + ff_inp(path)
+
+
+def _sub_length(job: Job, n: int) -> list[str]:
+    """2.7: -itsscale moves the lines of a subtitle track, how long each stays is set here."""
+    return [f"-bsf:s:{n}", f"setts=duration=DURATION/{RT.factor(job):.12g}"] if RT.on(job) else []
 
 
 def ext_delay(job: Job, s: Stream) -> float:
@@ -1578,8 +1620,8 @@ def _ext_input(job: Job, s: Stream, segs) -> list[str]:
     path = job.ext[ext_no(s)]["path"]
     if s.kind == "subtitle":                                        # one piece (more: the subtitles are dropped)
         k, d = sub_timing(job, s)
-        return timed_input(path, k, d, segs)
-    if segs:                                                        # sound: aligned and cut in the graph
+        return timed_input(path, k, d, segs, RT.factor(job))
+    if segs or RT.on(job):                                                        # sound: aligned and cut in the graph
         return ["-i", path]
     if d > 0:
         return ["-itsoffset", f"{d:.3f}", "-i", path]
@@ -1652,6 +1694,8 @@ def build_args(job: Job, ffmpeg: str, out_path: str, av: E.Available, hw_decode:
     meta_on = st.get("meta", True) and not side
     transforms = work_file(job, "vidstab", work_dir, "trf") if needs_vidstab(job) else ""
     hw = ["-hwaccel", "auto"] if enc is not None and enc.hw and hw_decode else []
+    if job.images:                                                 # 2.7: pictures are read by the processor
+        hw = []
     dec = ["-threads", str(threads)] if threads > 0 else []
     hs = p.get("burn") if p["video"] and not copy_v and mode != "vidstab" else None     # 2.0: burnt-in subtitles
     if hs is not None and hs.forced and hs.ext is None:
@@ -1726,9 +1770,9 @@ def build_args(job: Job, ffmpeg: str, out_path: str, av: E.Available, hw_decode:
             n_in += 1
     emb_in: dict[int, int] = {}                                   # 2.5: a re-timed subtitle of the source
     for s, _how in p["subs"]:
-        if ext_no(s) is None and sub_timed(job, s) and sync_ok(job):
+        if ext_no(s) is None and (sub_timed(job, s) or RT.on(job)) and sync_ok(job):
             k, d = sub_timing(job, s)
-            args += timed_input(job.src, k, d, segs)
+            args += timed_input(job.src, k, d, segs, RT.factor(job))
             emb_in[s.index] = n_in
             n_in += 1
     dist_in = None
@@ -1766,6 +1810,8 @@ def build_args(job: Job, ffmpeg: str, out_path: str, av: E.Available, hw_decode:
     for s in p["video"]:
         if copy_v:
             args += ["-map", vmap, "-c:v", "copy"]
+            if RT.on(job):                                         # 2.7: nothing encoded, only other times
+                args += RT.copy_args(job, s.fps or 25.0)
         else:
             if in_graph:
                 graph += _graph_video(job, enc, vsrc, ov_in, transforms, mode == "vidstab", hs, hs_label, work_dir)
@@ -1906,8 +1952,8 @@ def build_args(job: Job, ffmpeg: str, out_path: str, av: E.Available, hw_decode:
             if codec != "copy" else s.channels
         af = F.audio_filters(a_cfg, codec, s.rate, s.channels, s.layout, och) if codec != "copy" else []
         en = ext_no(s)
-        if en is not None and segs:
-            args += ["-map", _ext_audio_graph(job, s, ext_in[en], segs, n, af, graph)]
+        if en is not None and (segs or RT.on(job)):
+            args += ["-map", _ext_audio_graph(job, s, ext_in[en], segs or [(0.0, src_duration(job))], n, af, graph)]
             af = []
         elif en is not None:
             args += ["-map", f"{ext_in[en]}:{s.index}"]
@@ -1947,13 +1993,16 @@ def build_args(job: Job, ffmpeg: str, out_path: str, av: E.Available, hw_decode:
     for n, (s, how) in enumerate(p["subs"]):
         en = ext_no(s)
         if en is not None:
-            args += ["-map", f"{ext_in[en]}:{s.index}", f"-c:s:{n}", how]
+            args += ["-map", f"{ext_in[en]}:{s.index}", f"-c:s:{n}", how] + _sub_length(job, n)
             continue
         if s.index in emb_in:
-            args += ["-map", f"{emb_in[s.index]}:{s.index}", f"-c:s:{n}", how]
+            args += ["-map", f"{emb_in[s.index]}:{s.index}", f"-c:s:{n}", how] + _sub_length(job, n)
             continue
         ss = match_stream(job, base, s) or s
         args += ["-map", f"0:{ss.index}", f"-c:s:{n}", how]
+        if RT.on(job):                                            # 2.7: several copied pieces: times on the packets
+            k = f"{RT.factor(job):.12g}"
+            args += [f"-bsf:s:{n}", f"setts=pts=PTS/{k}:dts=DTS/{k}:duration=DURATION/{k}"]
     if not p["subs"]:
         args += ["-sn"]
     if not side and mode == "main":
@@ -1962,6 +2011,8 @@ def build_args(job: Job, ffmpeg: str, out_path: str, av: E.Available, hw_decode:
     args += meta_args(job, p, joined, meta_on)
     args += ["-dn", "-max_muxing_queue_size", "4096"]
     args += FM.mux_args(st, cont)                                 # 1.5: the container options
+    if job.images and ext_in and p["video"]:                      # 2.7: a song under pictures ends with them
+        args += ["-t", f"{out_duration(job):.3f}"]
     if cont == "mp3":
         args += ["-id3v2_version", "3"]
     args += ["-f", c.fmt, out_path]
@@ -1971,6 +2022,8 @@ def build_args(job: Job, ffmpeg: str, out_path: str, av: E.Available, hw_decode:
 
 
 def out_fps(job: Job) -> float:
+    if RT.on(job):                                                # 2.7
+        return RT.target_fps(job)
     v = job.settings.get("video", {})
     f = float(v.get("fps", 0) or 0)
     if f:
@@ -2190,7 +2243,8 @@ def out_name(job: Job, cfg: dict, taken=()) -> str:
         if os.path.normcase(os.path.abspath(path)) != os.path.normcase(os.path.abspath(job.src)):
             return path
     stem = os.path.splitext(os.path.basename(job.src))[0]
-    folder = cfg.get("out_dir") if cfg.get("out_mode") == "folder" and cfg.get("out_dir") else os.path.dirname(job.src)
+    folder = cfg.get("out_dir") if cfg.get("out_mode") == "folder" and cfg.get("out_dir") else \
+        job.images.get("folder") if job.images and os.path.isdir(job.images.get("folder") or "") else os.path.dirname(job.src)
     if job.out_dir:                                      # 2.0: the result folder of a watch folder
         folder = job.out_dir
     if clips_on(job) and (job.settings.get("split") or {}).get("folder", True):     # 2.6: «Film_clips»

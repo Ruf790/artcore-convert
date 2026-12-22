@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QToolButton, QVBoxLayout, QWi
 from . import ff, style
 from . import filters as F
 from . import job as J
+from . import rate as RT
 from .i18n import t
 
 PIECE = 10.0
@@ -104,7 +105,7 @@ class Grabber(QObject):
         src = _frame(exe, job.src, at, source_vf(job, w, h), a_png)
         files = job.parts or [job.out]
         if use_result and job.status == "done" and len(files) == 1 and files[0] and os.path.isfile(files[0]):
-            rt = J.map_time(J.segments(job), at)
+            rt = J.map_out(job, at)
             if rt is None:
                 return src, "", t("cmp_cut_out")
             path, rel = files[0], rt
@@ -122,7 +123,7 @@ class Grabber(QObject):
                     err = (getattr(r, "stderr", "") or "").strip().splitlines()
                     return src, "", (err[-1] if err else "ffmpeg")
                 self.piece, self.piece_at, self.piece_key = out, at, key
-            path, rel = self.piece, at - self.piece_at
+            path, rel = self.piece, (at - self.piece_at) / RT.factor(job)
         res = _frame(exe, path, rel, f"scale={w}:{h}:flags=bicubic,setsar=1", b_png)
         return src, res, "" if res else t("cmp_failed")
 

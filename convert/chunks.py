@@ -21,6 +21,7 @@ from PySide6.QtCore import QObject, Signal
 from . import config
 from . import encoders as E
 from . import job as J
+from . import rate as RT
 from .runner import Runner, _error_line, _q
 
 KEEP_DAYS = 14
@@ -83,6 +84,10 @@ def plan(job: J.Job, minutes: float) -> list[dict]:
     total = sum(b - a for a, b in segs)
     step = max(10.0, float(minutes) * 60.0)
     fps = J.out_fps(job) or (job.info.video.fps if job.info and job.info.video else 0) or 25.0
+    k, special = RT.factor(job), RT.special(job)           # 2.7: another speed / a smooth rate
+    if special and job.info and job.info.video and job.info.video.fps:
+        fps = job.info.video.fps                          # the cuts lie on frames of the source
+    step *= k
     if total <= step * 1.5:
         cuts = [0.0, total]
     else:
@@ -103,7 +108,14 @@ def plan(job: J.Job, minutes: float) -> list[dict]:
                     ya = round(ya * fps) / fps
                 pcs.append([round(xa, 6), round(ya, 6)])
             pos = s1
-        out.append({"n": i + 1, "pieces": pcs, "dur": round(sum(b - a for a, b in pcs), 6)})
+        out.append({"n": i + 1, "pieces": pcs, "dur": round(sum(b - a for a, b in pcs) / k, 6)})
+        if special:
+            # the exact number of frames of every chunk; all but the last read a little further, so that the filters
+            # that look at the next frames (blending, the motion) give the last ones too
+            dst = RT.target_fps(job)
+            out[-1]["frames"] = max(1, round(hi / k * dst) - round(lo / k * dst))
+            if i < len(cuts) - 2 and pcs:
+                pcs[-1][1] = round(min(J.src_duration(job), pcs[-1][1] + RT.CHUNK_PAD * max(1.0, k)), 6)
     return out
 
 
@@ -120,11 +132,16 @@ def key(job: J.Job, minutes: float, enc_id: str) -> str:
             job.ext[b.ext].get("delay") if b.ext is not None else 0, job.settings.get("hardsub")] if b else []
     data = json.dumps([fid, job.settings.get("video"), job.settings.get("filters"), job.settings.get("venc"),
                        job.settings.get("fmt"), job.settings.get("container"), job.trim, job.trim_cut,
-                       job.crop_found, minutes, enc_id, burn], sort_keys=True, default=str)
+                       job.crop_found, minutes, enc_id, burn, F_scan(job)], sort_keys=True, default=str)
     return hashlib.sha1(data.encode("utf-8")).hexdigest()[:16]
 
 
-def chunk_job(job: J.Job, pieces: list) -> J.Job:
+def F_scan(job) -> str:
+    from . import filters as F
+    return F.scan_kind(job)
+
+
+def chunk_job(job: J.Job, pieces: list, frames: int = 0) -> J.Job:
     """The task as one chunk: only these pieces of the picture — no sound, subtitles, chapters or tags."""
     k = copy.copy(job)
     k.settings = copy.deepcopy(job.settings)
@@ -139,6 +156,7 @@ def chunk_job(job: J.Job, pieces: list) -> J.Job:
                 for s in (info.of("audio") + info.of("subtitle") if info else [])}
     from . import hardsub as HS
     HS.pin(job, k)
+    k.chunk_frames = frames
     return k
 
 
@@ -288,7 +306,7 @@ class ChunkRunner(QObject):
             return
         while self.queue and len(self.kids) < self.workers:
             c = self.queue.pop(0)
-            k = chunk_job(self.job, c["pieces"])
+            k = chunk_job(self.job, c["pieces"], c.get("frames", 0))
             out = self._file(c["n"])
             try:
                 args = J.build_args(k, self.ffmpeg, out, self.av, self.hw, threads=self.threads)

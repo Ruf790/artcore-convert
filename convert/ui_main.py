@@ -312,6 +312,7 @@ class MainUI:
         A(m, "fa6s.film", t("add_files") + "…", self.add_files_dialog, "Ctrl+O")
         A(m, "fa6s.folder-open", t("add_folder") + "…", self.add_folder_dialog, "Ctrl+Shift+O")
         A(m, "fa6s.compact-disc", t("disc_open") + "…", self.open_disc_dialog, "Ctrl+D")
+        A(m, "fa6s.images", t("img_title") + "…", self.images_dialog, "Ctrl+I")
         A(m, "fa6s.floppy-disk", t("save_as") + "…", self.save_as, "Ctrl+S")
         m.addSeparator()
         A(m, "fa6s.file-export", t("q_save") + "…", self.save_task_list)

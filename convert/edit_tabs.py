@@ -299,11 +299,23 @@ class TrimTab(QWidget):
         p.position.connect(self.position_changed)
         p.duration.connect(self._opened)
         p.set_crop(self.view_crop)
+        p.set_speed(*self.view_speed)
+        p.set_look(self.view_look)
         if isinstance(p, mpvview.FramePreview):
             for b in (self.b_play, self.b_mute):
                 b.setVisible(False)
             if self.job is not None:
                 self.hint.setText(t("trm_hint") + "\n⚠ " + t("trm_no_mpv"))
+
+    view_speed = (1.0, "")                               # 2.7
+    view_look = ""
+
+    def set_view_result(self, speed: float = 1.0, sound: str = "", look: str = ""):
+        """2.7: the preview plays at the speed and with the colours of the result (1.0, "" = as the source)."""
+        self.view_speed, self.view_look = (speed, sound), look
+        if self.preview is not None:
+            self.preview.set_speed(speed, sound)
+            self.preview.set_look(look)
 
     def set_view_crop(self, rect):
         """2.1: the picture cut to (x, y, w, h) of the source as the result will be, or whole (None)."""
@@ -344,6 +356,7 @@ class TrimTab(QWidget):
             self._seek(start)                                # the file is already open: just go there
             self.open_at = None
         else:
+            self.preview.mf_fps = float(j.images.get("fps") or 0)      # 2.7: pictures
             self.preview.load(J.preview_src(j), start)
 
     def open_at_start(self, job, at: float):
@@ -940,10 +953,10 @@ class ChaptersTab(QWidget):
         pos = self.position()
         if pos is not None:
             at = J.map_time(J.segments(self.job), pos)
-            at = at if at is not None else J.out_duration(self.job)
+            at = at if at is not None else J.cut_duration(self.job)
         else:
             at = (max(a for a, _ in ch) + 60.0) if ch else 0.0
-        at = min(round(at, 3), max(0.0, J.out_duration(self.job) - 1))
+        at = min(round(at, 3), max(0.0, J.cut_duration(self.job) - 1))
         ch.append([at, t("ch_name_n", len(ch) + 1)])
         self._done()
 
@@ -969,6 +982,6 @@ class ChaptersTab(QWidget):
 
     def auto(self):
         if self.job is not None:
-            self.job.chapters = J.auto_chapters(J.out_duration(self.job), self.every.value(), t("ch_name_n", "{0}"))
+            self.job.chapters = J.auto_chapters(J.cut_duration(self.job), self.every.value(), t("ch_name_n", "{0}"))
             self._done()
 

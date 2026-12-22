@@ -5,8 +5,9 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QIcon
 import os
 
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QGroupBox,
-                               QHBoxLayout, QLabel, QLineEdit, QProgressBar, QPushButton, QRadioButton, QTextBrowser,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
+                               QGridLayout, QGroupBox,
+                               QHBoxLayout, QLabel, QLineEdit, QProgressBar, QPushButton, QRadioButton, QTextBrowser, QToolButton,
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout, QHeaderView, QWidget)
 
 from . import APP_TITLE, VERSION, ff, style
@@ -654,6 +655,135 @@ class DiscDialog(QDialog):
     def chosen(self) -> list[dict]:
         rows = sorted(self.view.indexOfTopLevelItem(it) for it in self.view.selectedItems())
         return [self.titles[self.view.topLevelItem(r).data(0, Qt.UserRole)] for r in rows]
+
+
+class ImagesDialog(QDialog):
+    """2.7: a video made of pictures: the frames of a render, or a slide show with so many seconds each and a song."""
+    RATES = (12, 15, 16, 23.976, 24, 25, 29.97, 30, 48, 50, 60)
+
+    def __init__(self, paths: list[str], folder: str = "", parent=None):
+        super().__init__(parent)
+        self.folder = folder
+        self.files: list[str] = []
+        self.setWindowTitle(t("img_title"))
+        self.setMinimumWidth(560)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 14, 18, 14)
+        lay.addWidget(_head(t("img_title")))
+        lay.addWidget(_hint(t("img_hint")))
+        row = QHBoxLayout()
+        for text, slot in ((t("img_folder"), self._pick_folder), (t("img_files"), self._pick_files)):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+        row.addStretch(1)
+        lay.addLayout(row)
+        self.found = QLabel()
+        self.found.setWordWrap(True)
+        lay.addWidget(self.found)
+        g = QGridLayout()
+        g.setColumnStretch(2, 1)
+        self.r_frames = QRadioButton(t("img_frames"))
+        self.fps = QComboBox()
+        self.fps.setEditable(True)
+        for r in self.RATES:
+            self.fps.addItem(f"{r:g}", r)
+        self.fps.setCurrentText("24")
+        self.r_slides = QRadioButton(t("img_slides"))
+        self.secs = QDoubleSpinBox()
+        self.secs.setRange(0.1, 600)
+        self.secs.setDecimals(1)
+        self.secs.setValue(3)
+        self.secs.setSuffix(" " + t("img_sec"))
+        g.addWidget(self.r_frames, 0, 0)
+        g.addWidget(self.fps, 0, 1)
+        g.addWidget(QLabel(t("img_fps")), 0, 2)
+        g.addWidget(self.r_slides, 1, 0)
+        g.addWidget(self.secs, 1, 1)
+        g.addWidget(QLabel(t("img_each")), 1, 2)
+        lay.addLayout(g)
+        row = QHBoxLayout()
+        row.addWidget(QLabel(t("img_sound")))
+        self.snd = QLineEdit()
+        self.snd.setPlaceholderText(t("img_sound_none"))
+        row.addWidget(self.snd, 1)
+        b = QToolButton()
+        b.setObjectName("ctl")
+        b.setIcon(style.icon("fa6s.folder-open", style.ICON))
+        b.clicked.connect(self._pick_sound)
+        row.addWidget(b)
+        lay.addLayout(row)
+        self.length = _hint("")
+        lay.addWidget(self.length)
+        lay.addStretch(1)
+        self.box = _buttons(self)
+        lay.addWidget(self.box)
+        self.r_frames.setChecked(True)
+        for s in (self.r_frames.toggled, self.fps.currentTextChanged, self.secs.valueChanged):
+            s.connect(lambda *_: self._show())
+        self.set_paths(paths)
+
+    def set_paths(self, paths: list[str]):
+        from . import images as IM
+        self.files, self.left = IM.collect(paths)
+        self.look = IM.look(self.files[0]) if self.files else None
+        if self.files:                                       # numbered frames, or some photos?
+            import re
+            stems = {re.sub(r"\d+", "#", os.path.basename(f)).lower() for f in self.files}
+            (self.r_slides if len(self.files) < 12 or len(stems) > 3 else self.r_frames).setChecked(True)
+        self._show()
+
+    def rate(self) -> float:
+        if self.slides():
+            return 1 / self.secs.value()
+        try:
+            return max(1.0, min(240.0, float(self.fps.currentText().replace(",", "."))))
+        except ValueError:
+            return 24.0
+
+    def slides(self) -> bool:
+        return self.r_slides.isChecked()
+
+    def sound(self) -> str:
+        p = self.snd.text().strip()
+        return p if os.path.isfile(p) else ""
+
+    def _show(self):
+        from . import probe as P
+        n = len(self.files)
+        self.fps.setEnabled(self.r_frames.isChecked())
+        self.secs.setEnabled(self.r_slides.isChecked())
+        if not n:
+            self.found.setText(t("img_none"))
+            self.length.setText("")
+        else:
+            size = f", {self.look[0]}×{self.look[1]}" if self.look and self.look[0] else ""
+            a, b = os.path.basename(self.files[0]), os.path.basename(self.files[-1])
+            self.found.setText(t("img_found", n, size) + f"\n{a} … {b}" +
+                               ("\n" + t("img_left", self.left) if self.left else ""))
+            self.length.setText(t("img_len", P.fmt_time(n / self.rate())))
+        self.box.button(QDialogButtonBox.Ok).setEnabled(bool(n))
+
+    def _pick_folder(self):
+        d = QFileDialog.getExistingDirectory(self, t("img_folder"), self.folder)
+        if d:
+            self.folder = d
+            self.set_paths([d])
+
+    def _pick_files(self):
+        from .images import EXT
+        fs, _ = QFileDialog.getOpenFileNames(self, t("img_files"), self.folder,
+                                             t("f_overlay_files") + " (" + " ".join("*" + e for e in EXT) + ")")
+        if fs:
+            self.folder = os.path.dirname(fs[0])
+            self.set_paths(fs)
+
+    def _pick_sound(self):
+        from . import AUDIO_EXT
+        f, _ = QFileDialog.getOpenFileName(self, t("img_sound"), self.folder,
+                                           t("audio_files") + " (" + " ".join("*" + e for e in AUDIO_EXT) + ")")
+        if f:
+            self.snd.setText(f)
 
 
 class DemuxDialog(QDialog):
