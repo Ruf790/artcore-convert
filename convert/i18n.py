@@ -296,6 +296,8 @@ STRINGS = {
     "f_fps_mode_vfr": ("Переменная (VFR)", "Variable (VFR)"),
     "f_fps_dedup":    ("Выбросить повторяющиеся кадры (mpdecimate, VFR)", "Drop repeated frames (mpdecimate, VFR)"),
     "f_note_vidstab": ("Два прохода: сначала анализ движения, потом кодирование.", "Two passes: the motion analysis, then the encode."),
+    # 1.3: sound filters
+    "a_delay":        ("Задержка", "Delay"),
     "a_delay_tip":    ("Сдвинуть звук: + позже, − раньше (мс)", "Shift the sound: + later, − earlier (ms)"),
     "a_gain":         ("Усиление", "Gain"),
     "a_gain_tip":     ("Громче / тише в дБ (видно на кривой громкости под картинкой)", "Louder / quieter in dB (shown on the loudness curve under the picture)"),
