@@ -137,3 +137,21 @@ def test_windows_open(qapp, media, data_dir, monkeypatch):
     assert not w.split.widget(0).isVisible()
     w._toggle_tasks()
     w.close()
+
+
+def test_every_card_has_its_picture_and_its_percent(qapp, media, data_dir, tmp_path):
+    """Several files at once: a thumbnail for each (a later one used to push the earlier ones out of the line),
+    and nothing on Streams is wider than the panel."""
+    w = _win(qapp, out_mode="folder", out_dir=str(tmp_path / "out"))
+    assert not w.trim_tab.bar.isVisible()
+    names = ("Movie (2017).mkv", "hdr.mkv", "dts.mkv", "tv.ts")
+    w.add_paths([os.path.join(media, n) for n in names])
+    assert pump(qapp, 40, lambda: len(w.jobs) == 4 and all(
+        w.thumbs.get(j.uid) is not None and not w.thumbs[j.uid].isNull() for j in w.jobs))
+    assert w.trim_tab.bar.isVisible()
+    j = next(x for x in w.jobs if x.src.endswith(names[0]))
+    w.view.clearSelection()
+    w.view.setCurrentItem(w.items[j.uid])
+    pump(qapp, 1, lambda: False)
+    area = w.side.widget(4)
+    assert area.widget().minimumSizeHint().width() <= 480

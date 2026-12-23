@@ -247,6 +247,7 @@ class FilterRows(QWidget):
         g.setVerticalSpacing(3)
         self.checks: dict[str, QCheckBox] = {}
         self.values: dict[str, QLabel] = {}
+        self.names: dict[str, QLabel] = {}
         self.gears: dict[str, QToolButton] = {}
         for r, name in enumerate(F.VIDEO_ROWS):
             cb = QCheckBox()
@@ -272,6 +273,7 @@ class FilterRows(QWidget):
             g.addWidget(val, r, 2)
             g.addWidget(b, r, 3)
             self.checks[name], self.values[name], self.gears[name] = cb, val, b
+            self.names[name] = lab
         g.setColumnStretch(2, 1)
 
     def show_state(self, st: dict, job=None, enc=None, bits: int = 8, enabled: bool = True):
@@ -281,7 +283,8 @@ class FilterRows(QWidget):
             cb.blockSignals(True)
             cb.setChecked(on)
             cb.blockSignals(False)
-            self.values[name].setText(text)
+            self.values[name].setText("" if not on and text == t("f_off") else text)
+            self.names[name].setStyleSheet("" if on else f"color: {style.MUTED};")      # what is on stands out
             self.values[name].setToolTip(text)
             for w in (cb, self.gears[name]):
                 w.setEnabled(enabled or name == "speed")          # 2.7: a copied film and a sound can go faster too

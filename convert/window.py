@@ -85,7 +85,7 @@ class Slot:
 
 
 class Worker:
-    """One background thread for ffprobe and the preview frames (jobs in order, newest thumbnail wins)."""
+    """One background thread for ffprobe and the preview frames (jobs in order; a newer thumbnail of the same task wins)."""
 
     def __init__(self, bridge: Bridge):
         self.bridge = bridge
@@ -101,7 +101,7 @@ class Worker:
 
     def thumb(self, uid: int, path: str, at: float):
         with self.cond:
-            self.jobs = [j for j in self.jobs if j[0] != "thumb"]
+            self.jobs = [j for j in self.jobs if j[0] != "thumb" or j[1] != uid]
             self.jobs.append(("thumb", uid, path, at))
             self.cond.notify()
 
@@ -949,6 +949,7 @@ class MainWindow(MainUI, QMainWindow):
         else:
             text = t("s_" + j.status)
         it.setText(COL_STATE, text)
+        self.view.viewport().update(self.view.visualItemRect(it))      # a card shows what the hidden columns hold
         tip = j.error if j.status == "error" else (j.out if j.status == "done" else "")
         it.setToolTip(COL_STATE, tip)
         bold = j.status in ("run", "pause")
@@ -970,6 +971,7 @@ class MainWindow(MainUI, QMainWindow):
         done = sum(1 for j in self.jobs if j.status == "done")
         self.q_count.setText(t("q_count", len(self.jobs), waiting, done) if self.jobs else "")
         self.empty.setVisible(not self.jobs)
+        self.trim_tab.bar.setVisible(bool(self.jobs))                  # no film: no empty strip under the picture
         self._update_buttons()
         self._update_total()
         self.save_timer.start()
