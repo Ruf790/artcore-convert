@@ -265,6 +265,7 @@ def selftest() -> int:
         selftest_20(win, app, src, tmp, lines)
         selftest_21(win, app, wide, tmp, lines)
         selftest_23(tmp, lines)
+        selftest_27(win, app, tmp, lines)
         win.close()
         with open(out, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
@@ -611,6 +612,78 @@ def selftest_23(tmp: str, lines: list) -> None:
     lines.append(f"2.5 sync: x{r['scale']:.6f} {r['delay']:+.3f} s, sure {r['sure']:.1f}")
     if abs(r["scale"] - k25) > 1e-6 or abs(r["delay"] - 2.0) > 0.05:
         raise RuntimeError(f"2.5: the subtitle sync found {r}")
+
+
+def selftest_27(win, app, tmp: str, lines: list) -> None:
+    """2.7 in the built exe, with its own ffmpeg: the speed in every way (encoded and copied), curves and a LUT whose
+    path has a drive letter, a look at interlaced frames, a video of pictures through the window, the preview."""
+    import time
+    from . import encoders as E, ff, probe
+    from . import filters as F
+    from . import images as IM
+    from . import job as J
+    from . import rate as RT
+    d = os.path.join(tmp, "v27 it's [кадры]")
+    os.makedirs(os.path.join(d, "pics"), exist_ok=True)
+    src, tv = os.path.join(d, "src27.mkv"), os.path.join(d, "tv27.mkv")
+    for args in (["-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=2", "-f", "lavfi", "-i", "sine=f=500:d=2",
+                  "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", src],
+                 ["-f", "lavfi", "-i", "testsrc2=s=360x288:r=50:d=3", "-vf", "tinterlace=mode=interleave_bottom,setfield=prog",
+                  "-c:v", "libx264", "-preset", "ultrafast", "-crf", "8", "-flags", "+ilme+ildct", tv],
+                 ["-f", "lavfi", "-i", "testsrc2=s=161x121:r=24", "-frames:v", "12", "-start_number", "1",
+                  os.path.join(d, "pics", "f_%d.png")]):
+        r = ff.run([ff.ffmpeg(), "-hide_banner", "-v", "error", "-y", *args], 60)
+        if r.returncode != 0:
+            raise RuntimeError("2.7: making the clips failed: " + r.stderr[-300:])
+    av = E.Available({"x264": True})
+    cube = os.path.join(d, "half.cube")
+    with open(cube, "w", encoding="utf-8") as f:
+        f.write("LUT_3D_SIZE 2\n" + "".join(f"{r_ / 2} {g / 2} {b / 2}\n" for b in (0, 1) for g in (0, 1) for r_ in (0, 1)))
+    look = {"curves": {"on": True, "m": [[0, 0], [0.5, 0.6], [1, 1]]}, "lut": {"on": True, "path": cube, "strength": 80}}
+    for k, mode, sound, copy in ((2.0, "nearest", "tempo", False), (0.5, "flow", "pitch", False), (4.0, "blur", "tempo", False),
+                                 (0.95904, "pts", "tempo", False), (0.95904, "pts", "tempo", True)):
+        j = J.Job(src=src, settings=J.merged({
+            "container": "mkv", "video": {"encoder": "x264", "speed": 7, "mode": "copy" if copy else "encode"},
+            "filters": {"speed": {"on": True, "speed": k, "mode": mode, "audio": sound, "quality": "fast"}, **look}}))
+        j.info = probe.probe(src)
+        out = os.path.join(d, f"speed_{k}_{mode}_{copy}.mkv")
+        r = ff.run(J.build_args(j, ff.ffmpeg(), out, av, False, work_dir=d), 120)
+        res = probe.probe(out)
+        lines.append(f"2.7 speed {RT.text(j)}{' (copied)' if copy else ''}: {res.duration:.2f} s, "
+                     f"{res.video.fps if res.video else 0:.3f} fps")
+        if r.returncode != 0 or abs(res.duration - 2 / k) > 0.15 or abs(res.video.fps - RT.target_fps(j)) > 0.05:
+            raise RuntimeError(f"2.7: the speed {k} {mode}: {res.duration} s {r.stderr[-400:]}")
+    i = probe.probe(tv)
+    s = F.detect_interlace(ff.ffmpeg(), tv, i.duration, i.video.fps)
+    lines.append(f"2.7 a look at the frames: {s}; bwdif_cuda here: {F.gpu_deint_ok()}")
+    if not s or s["kind"] != "bff":
+        raise RuntimeError(f"2.7: interlaced frames not recognised: {s}")
+    files, _left = IM.collect([os.path.join(d, "pics")])
+    n0 = len(win.jobs)
+    win.add_images(files, 12)
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 20 and (len(win.jobs) == n0 or win.jobs[-1].info is None):
+        app.processEvents()
+        time.sleep(0.02)
+    j = win.jobs[-1]
+    out = os.path.join(d, "pics.mp4")
+    j.settings = J.merged({"container": "mp4", "video": {"encoder": "x264", "speed": 7}})
+    r = ff.run(J.build_args(j, ff.ffmpeg(), out, av, False, work_dir=d), 60)
+    res = probe.probe(out)
+    win.show_side("streams")
+    win.b_as_result.setChecked(True)
+    t0 = time.monotonic()
+    pv = win.trim_tab.preview
+    while time.monotonic() - t0 < 8 and getattr(pv, "ctx", None) is not None and not pv.dur:
+        app.processEvents()
+        time.sleep(0.02)
+    lines.append(f"2.7 pictures: {len(files)} → {res.duration:.2f} s, {res.video.width}x{res.video.height}; "
+                 f"preview {getattr(pv, 'dur', 0)} s")
+    if r.returncode != 0 or abs(res.duration - 1) > 0.1 or (res.video.width, res.video.height) != (160, 120):
+        raise RuntimeError(f"2.7: the pictures: {res.duration} s {r.stderr[-400:]}")
+    if getattr(pv, "ctx", None) is not None and abs(pv.dur - 1) > 0.15:
+        raise RuntimeError(f"2.7: the preview of the pictures: {pv.dur} s")
+    win.jobs.remove(j)
 
 
 def selftest_21(win, app, wide: str, tmp: str, lines: list) -> None:

@@ -21,7 +21,9 @@ from . import probe as P
 from . import logs
 from . import delay as DL
 from . import mpvview
-from .filter_ui import NEEDS_PARAMS, FilterDialog, short_name
+from . import images as IM
+from . import rate as RT
+from .filter_ui import NEEDS_PARAMS, FilterDialog, short_name, speed_text
 from .i18n import t
 from .runner import Runner
 from .ui_main import MainUI
@@ -46,6 +48,7 @@ class Bridge(QObject):
     update = Signal(object, str)
     gpu = Signal(dict)
     crop = Signal(int, object)            # uid, (l, t, r, b) | None — the automatic crop
+    scan = Signal(int, object)            # 2.7: uid, filters.detect_interlace's answer | None
     extra = Signal(int, str, object)      # 1.4: uid, path, MediaInfo of a joined / external file
     split = Signal(int, object)           # 1.4: slot number, the cut times (by size) or an error text
     propedit = Signal(int, bool, str, object)   # 2.3: uid, ok, mkvpropedit's message, the file read again
@@ -170,6 +173,8 @@ class MainWindow(MainUI, QMainWindow):
         self.bridge.gpu.connect(self._on_gpu)
         self.bridge.crop.connect(self._on_crop)
         self._crop_busy: set[int] = set()        # tasks whose black bars are being looked for
+        self.bridge.scan.connect(self._on_scan)
+        self._scan_busy: set[int] = set()        # 2.7: … whose frames are being looked at for combing
         self.bridge.extra.connect(self._on_extra)
         self.bridge.split.connect(self._on_split_times)
         self.bridge.propedit.connect(self._on_propedit)
@@ -544,7 +549,58 @@ class MainWindow(MainUI, QMainWindow):
             if DS.disc_root(d):                           # 1.8: a disc folder: its titles, not its files
                 self.open_disc(d)
                 return
+            if IM.only_images([d]):                       # 2.7: a folder of frames
+                self.images_dialog([d])
+                return
             self.add_paths([d])
+
+    # ── 2.7: a video made of pictures ─────────────────────────
+    def images_dialog(self, paths: list[str] | None = None) -> int:
+        """The pictures (files, folders; None: chosen in the window) → one task."""
+        from .dialogs import ImagesDialog
+        d = ImagesDialog(paths or [], self.cfg.get("last_dir", ""), self)
+        self._images_dlg = d
+        if not d.exec() or not d.files:
+            return 0
+        self.cfg["last_dir"] = os.path.dirname(d.files[0])
+        return self.add_images(d.files, d.rate(), d.sound(), d.slides())
+
+    def add_images(self, files: list[str], fps: float, sound: str = "", slides: bool = False, wait=None) -> int:
+        from PySide6.QtWidgets import QProgressDialog
+        bar = QProgressDialog(t("img_preparing"), t("cancel"), 0, len(files), self)
+        bar.setWindowTitle(t("img_title"))
+        bar.setWindowModality(Qt.WindowModal)
+        bar.setMinimumDuration(400)
+
+        def step(n: int, _all: int) -> bool:
+            bar.setValue(n)
+            return not bar.wasCanceled()
+        try:
+            src, im = IM.make(files, fps, progress=step)
+        except InterruptedError:
+            return 0
+        except (OSError, ValueError) as e:
+            self._toast(f"{t('img_failed')}: {e}")
+            return 0
+        finally:
+            bar.close()
+        st = self.new_settings()
+        v = st.setdefault("video", {})
+        if v.get("mode", "encode") == "copy":
+            v["mode"] = "encode"                          # pictures can't be copied into a video
+        if slides:                                        # a still every few seconds: players want a usual rate
+            v["fps"] = v.get("fps") or 25
+            st.setdefault("filters", F.defaults()).setdefault("fps", {})["mode"] = "cfr"
+        j = J.Job(src=src, settings=st, preset=self.cfg.get("preset", ""))
+        j.images = im
+        if sound:
+            j.ext.append(J.clean_ext({"path": os.path.abspath(sound), "kind": "audio"}))
+        self._append(j)
+        self._queue_changed()
+        self.view.setCurrentItem(self.items[j.uid])
+        if im.get("bad"):
+            self._toast(t("img_bad", im["bad"]))
+        return 1
 
     # ── 1.8: Blu-ray / DVD ────────────────────────────────────
     def open_disc_dialog(self):
@@ -608,6 +664,8 @@ class MainWindow(MainUI, QMainWindow):
                 n += self.open_disc(p)
             rest = [p for p in paths if p not in discs]
             return n + (self.add_incoming(rest, target_uid, ask) if rest else 0)
+        if ask and IM.only_images(paths):                 # 2.7: pictures dropped: a video of them
+            return self.images_dialog(paths)
         return self._add_incoming(paths, target_uid, ask)
 
     def _add_incoming(self, paths: list[str], target_uid: int = 0, ask: bool = True) -> int:
@@ -814,6 +872,8 @@ class MainWindow(MainUI, QMainWindow):
         if j is None:
             return
         j.info = info
+        if j.images:
+            IM.fix_info(j)
         ti = self.__dict__.get("_disc_titles", {}).pop(uid, None)
         if ti is not None and not info.error:              # 1.8: the disc's languages and chapters
             from . import disc as DS
@@ -1883,6 +1943,7 @@ class MainWindow(MainUI, QMainWindow):
         self._edit_tabs()
         for j in self.selected_jobs()[:1]:
             self._want_crop(j)
+            self._want_scan(j)
         self._update_frame_overlay()
         self._gain_preview()
         self._show_out_path()
@@ -1999,6 +2060,7 @@ class MainWindow(MainUI, QMainWindow):
     def _filters_changed(self):
         for j in self.selected_jobs():
             self._want_crop(j)
+            self._want_scan(j)
         self._load_settings()
         self._update_frame_overlay()
         js = self.selected_jobs()
@@ -2022,6 +2084,7 @@ class MainWindow(MainUI, QMainWindow):
                 self._set("video", "fps", 0)
                 for k in ("interp", "dedup"):
                     self._setf(name, k, False)
+                self._setf(name, "smooth", "")
                 self._setf(name, "mode", "auto")
             else:
                 self._filters_changed()
@@ -2039,20 +2102,22 @@ class MainWindow(MainUI, QMainWindow):
             self._filter_action(name, "draw")
         elif on and name == "overlay" and not f.get("path"):
             self._filter_gear(name)
+        elif on and name in ("speed", "curves"):                     # 2.7
+            self._filter_gear(name)
         elif on and name in NEEDS_PARAMS and not F.is_on(self._first_job() or _Shim(st), name):
             self._filter_gear(name)
 
     def _filters_on(self, j: J.Job) -> list[str]:
         """The names of the video filters that will run on j (the Info tab)."""
         v = j.settings.get("video", {})
-        if v.get("mode", "encode") != "encode" or j.info is None or j.info.video is None:
-            return []
+        if j.info is None or v.get("mode", "encode") != "encode" or j.info.video is None:
+            return [f"{short_name('speed')} {speed_text(RT.factor(j))}"] if RT.on(j) else []
         enc = self.av.resolve(v.get("encoder", "auto_hevc")) if self.av_ready else E.BY_ID.get(v.get("encoder", ""))
         bits = J.out_bits(j, enc)
         out = []
         for name in F.VIDEO_ROWS:
             if F.is_on(j, name, enc, bits):
-                out.append(short_name(name))
+                out.append(short_name(name) + (f" {speed_text(RT.factor(j))}" if name == "speed" else ""))
         return out
 
     def _first_job(self):
@@ -2067,6 +2132,8 @@ class MainWindow(MainUI, QMainWindow):
             d.action.connect(self._filter_action)
             d.finished.connect(lambda _r, n=name: self._dialog_closed(n))
             self.f_dialogs[name] = d
+            if name == "speed":
+                d.set_presets(self.cfg.get("speed_presets") or [])
         self._fill_filter_dialog(name)
         d.show()
         d.raise_()
@@ -2106,8 +2173,24 @@ class MainWindow(MainUI, QMainWindow):
             note = t("f_note_libplacebo")
         elif name == "deshake" and f.get("method") == "vidstab":
             note = t("f_note_vidstab")
-        elif name == "fps" and f.get("interp"):
-            note = t("f_note_interp")
+        elif name == "fps":
+            sm = RT.smooth(_Shim(st))
+            en["smooth"] = bool(float(v.get("fps", 0) or 0))
+            note = t("f_note_smooth_" + sm) if sm != "off" and en["smooth"] else ""
+        elif name == "interlace":                                    # 2.7
+            en["scan"] = j is not None and j.info.video is not None and j.uid not in self._scan_busy
+            if j is not None and j.uid in self._scan_busy:
+                note = t("f_scan_busy")
+            elif j is not None and j.scan is not None:
+                note = t("f_scan_" + (j.scan.get("kind") or "none"), *(j.scan.get(k, 0) for k in ("tff", "bff", "prog")))
+            if f.get("method") == "bwdif_cuda" and F._gpu_deint is False:
+                note += ("\n" if note else "") + t("f_note_no_cuda")
+        elif name == "speed":
+            note = self._speed_note(j, st, en)
+        elif name == "curves":
+            note = t("f_curves_hint")
+        elif name == "lut" and f.get("path") and not os.path.isfile(f["path"]):
+            note = "⚠ " + t("f_overlay_missing")
         elif name == "pixfmt" and enc is not None:
             can = F.CHROMAS.get(enc.id, ("420",))
             if len(can) < 3:
@@ -2128,10 +2211,91 @@ class MainWindow(MainUI, QMainWindow):
             self.b_as_result.setChecked(False)            # 2.1: the logo is drawn on the whole frame
             self._update_frame_overlay()
             self.frame_ov.start_draw()
+        elif act == "scan" and j is not None:                       # 2.7
+            j.scan = None
+            self._want_scan(j, force=True)
+            self._fill_filter_dialog(name)
+        elif act.startswith("preset") and name == "speed":
+            self._speed_preset(act)
         elif act == "reset" and name == "color":
             for k, val in F.FILTER_DEFAULTS["color"].items():
                 if k != "on":
                     self._setf(name, k, val)
+
+    # ── 2.7: the speed ────────────────────────────────────────
+    def _speed_note(self, j, st: dict, en: dict) -> str:
+        """What will come out: the length before → after, the frame rate, how the frames are made; what is off."""
+        copied = st.get("video", {}).get("mode") == "copy"
+        f = F.fset(st, "speed")
+        en["mode"] = not copied
+        en["quality"] = not copied and f.get("mode") == "flow"
+        out = []
+        if j is not None and RT.on(j):
+            enc = J.resolve(j, self.av) if self.av_ready else None
+            a, b = J.cut_duration(j), J.out_duration(j)
+            if a:
+                out.append(t("f_speed_len", P.fmt_time(a), P.fmt_time(b)))
+            if j.info.video is not None and st.get("video", {}).get("mode") != "none":
+                way = "pts" if copied else RT.how(j, enc)
+                out.append(t("f_speed_way", f"{RT.target_fps(j, enc):.3f}".rstrip("0").rstrip("."), t("f_speed_how_" + way)))
+                if way == "flow":
+                    out.append(t("f_note_smooth_flow"))
+        if copied:
+            out.append(t("f_speed_copy"))
+        if not self.b_as_result.isChecked():
+            out.append(t("f_speed_view"))
+        return "\n".join(out)
+
+    def _speed_preset(self, act: str):
+        own = [list(p) for p in self.cfg.get("speed_presets") or []]
+        f = F.fset(self._shown_settings(), "speed")
+        d = self.f_dialogs.get("speed")
+        if act.startswith("preset:"):
+            i = act[7:]
+            if i.startswith("own") and int(i[3:]) < len(own):
+                p = own[int(i[3:])]
+                vals = dict(zip(("speed", "mode", "quality", "audio"), p[1:]))
+            else:
+                k = dict(RT.PRESETS).get(i)
+                if k is None:
+                    return
+                vals = {"speed": k}
+                if i in ("pal_film", "film_pal", "pal_24", "p24_pal"):
+                    vals["mode"] = "pts"                              # every frame of the film once
+                elif i.startswith("lapse"):
+                    vals["mode"] = "blur"
+                elif f.get("mode") == "pts":
+                    vals["mode"] = "nearest"
+            for k, val in vals.items():
+                self._setf("speed", k, val)
+            return
+        if act == "preset_add":
+            from PySide6.QtWidgets import QInputDialog
+            name, ok = QInputDialog.getText(d or self, t("f_speed_preset_add"), t("preset_name"))
+            name = name.strip()
+            if not ok or not name:
+                return
+            own = [p for p in own if p[0] != name]
+            own.append([name, RT.exact(float(f.get("speed") or 1)), f.get("mode"), f.get("quality"), f.get("audio")])
+        elif act == "preset_del" and d is not None:
+            i = str(d.w["preset"].box.currentData() or "")
+            if not i.startswith("own") or int(i[3:]) >= len(own):
+                return
+            del own[int(i[3:])]
+        self.cfg["speed_presets"] = own
+        config.save(self.cfg)
+        if d is not None:
+            d.set_presets(own)
+            self._fill_filter_dialog("speed")
+
+    def _view_look(self, j: J.Job) -> str:
+        """The colour filters of the result for the preview ("" for HDR: mpv brings that down its own way)."""
+        src = j.info.video
+        if j.settings.get("video", {}).get("mode", "encode") != "encode" or src.hdr:
+            return ""
+        enc = J.resolve(j, self.av) if self.av_ready else None
+        parts = F.color_filters(j) + F.rgb_filters(j, enc, 8)
+        return ",".join(parts)
 
     def _delogo_drawn(self, x: int, y: int, w: int, h: int):
         for k, val in (("x", x), ("y", y), ("w", w), ("h", h)):
@@ -2139,11 +2303,18 @@ class MainWindow(MainUI, QMainWindow):
         self._setf("delogo", "on", True)
 
     def _update_frame_overlay(self):
+        self._frame_overlay()
+        j = self._first_job()                            # 2.7: the preview runs at another speed: say so
+        if j is not None and self.b_as_result.isEnabled() and self.b_as_result.isChecked() and RT.on(j):
+            self.cv_note.setText(" · ".join(x for x in (f"{short_name('speed')} {speed_text(RT.factor(j))}", self.cv_note.text()) if x))
+
+    def _frame_overlay(self):
         """The crop frame and the logo rectangle of the selected task over its picture."""
         j = self._first_job()
         if j is None or j.info is None or j.info.video is None or self.trim_tab.job is not j:
             self.frame_ov.set_state((0, 0, 1.0), None, None)
             self.trim_tab.set_view_crop(None)
+            self.trim_tab.set_view_result()
             self.b_as_result.setEnabled(False)
             self.cv_note.setText("")
             return
@@ -2154,6 +2325,10 @@ class MainWindow(MainUI, QMainWindow):
         logo = tuple(int(lg.get(k, 0) or 0) for k in ("x", "y", "w", "h")) if lg.get("on") else None
         self.b_as_result.setEnabled(True)
         rect = mpvview.crop_rect(crop, vs.width, vs.height)
+        if self.b_as_result.isChecked():                              # 2.7: + the speed, the sound, the colours
+            self.trim_tab.set_view_result(RT.factor(j), RT.sound(j), self._view_look(j))
+        else:
+            self.trim_tab.set_view_result()
         if not self.b_as_result.isChecked():
             self.trim_tab.set_view_crop(None)
             self.cv_note.setText("")
@@ -2178,6 +2353,8 @@ class MainWindow(MainUI, QMainWindow):
     def set_crop_view(self, on: bool):
         """2.1: the «Show the result» button over the picture (Streams, Trim)."""
         self._update_frame_overlay()
+        if "speed" in self.f_dialogs:                    # 2.7: its hint about this very button
+            self._fill_filter_dialog("speed")
 
     def _gain_preview(self):
         """The Volume of the first audio track, shown on the loudness curve."""
@@ -2218,6 +2395,41 @@ class MainWindow(MainUI, QMainWindow):
         if j in self.selected_jobs():
             self._load_settings()
             self._update_frame_overlay()
+            self._show_info(j)
+        if self.running:
+            QTimer.singleShot(0, self._next)
+
+    # 2.7: is it interlaced — by the frames, in a thread, once per file
+    def _want_scan(self, j: J.Job, force: bool = False) -> bool:
+        """True while the frames of j are still being looked at."""
+        if j.info is None or j.info.error or j.info.video is None or (j.scan is not None and not force) or \
+                not (force or F.scan_wanted(j)):
+            return False
+        if j.uid in self._scan_busy:
+            return True
+        self._scan_busy.add(j.uid)
+        exe, src, dur, fps, uid = ff.ffmpeg(), j.src, j.info.duration, j.info.video.fps or 25.0, j.uid
+
+        def work():
+            res = None
+            try:
+                res = F.detect_interlace(exe, src, dur, fps) if exe else None
+            except Exception:                             # noqa: BLE001
+                pass
+            self.bridge.scan.emit(uid, res)
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def _on_scan(self, uid: int, res):
+        self._scan_busy.discard(uid)
+        j = next((x for x in self.jobs if x.uid == uid), None)
+        if j is None:
+            return
+        j.scan = res if res else {"kind": ""}
+        self._refresh(j)
+        self._queue_changed()
+        if j in self.selected_jobs():
+            self._load_settings()
             self._show_info(j)
         if self.running:
             QTimer.singleShot(0, self._next)
@@ -2352,7 +2564,6 @@ class MainWindow(MainUI, QMainWindow):
             fj = jobs[0] if len(jobs) >= 1 and jobs[0].info is not None and not jobs[0].info.error else None
             self.f_rows.show_state(st, fj, enc if enc_on else None, J.out_bits(fj, enc) if fj and enc_on else 8,
                                    enc_on)
-            self.f_head.setEnabled(enc_on)
             for name in list(self.f_dialogs):
                 self._fill_filter_dialog(name)
             sel(self.a_tracks, a.get("tracks", "all"))
@@ -2715,6 +2926,9 @@ class MainWindow(MainUI, QMainWindow):
             if self._want_crop(j):
                 self.st_name.setText(f"{j.name}: {t('f_detecting')}")
                 return                                    # _on_crop calls us again
+            if self._want_scan(j):                        # 2.7
+                self.st_name.setText(f"{j.name}: {t('f_scan_busy')}")
+                return                                    # _on_scan calls us again
             if not self._start(slot, j):
                 continue
 
@@ -3603,6 +3817,7 @@ class MainWindow(MainUI, QMainWindow):
                 continue
             self._append(j)
         self._queue_changed()
+        IM.clean([j.src for j in self.jobs])              # 2.7
 
     def restore_geometry(self):
         g = self.cfg.get("geometry")
@@ -3677,6 +3892,7 @@ class _Shim:
 
     def __init__(self, st: dict):
         self.settings, self.info, self.crop_found = st, None, None
+        self.scan, self.images = None, {}
 
 
 def _pids(runner) -> list[int]:

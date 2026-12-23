@@ -7,9 +7,9 @@ rate from video.fps, Pixel format its bit depth from video.bits.
 
 The video chain, in this order:
   inverse telecine / deinterlace → delogo → crop → HDR → SDR → rotation → stabilisation → noise reduction →
-  scale (the resolution) → pad → aspect → colour → sharpen → grain → frame rate → overlay → pixel format /
-  colour space (→ the GIF palette)
-Sound, per track: delay → volume → (normalisation) → sample rate; the bit depth is the encoder's sample format.
+  scale (the resolution) → pad → aspect → colour → curves → LUT → sharpen → grain → speed and frame rate (rate.py) →
+  overlay → pixel format / colour space (→ the GIF palette)
+Sound, per track: delay → speed → volume → (normalisation) → sample rate; the bit depth is the encoder's sample format.
 The pieces of a trim go through the same chain after the concat filter."""
 from __future__ import annotations
 
@@ -17,6 +17,8 @@ import concurrent.futures
 import copy
 import os
 import re
+
+from . import rate as RT
 
 FILTER_DEFAULTS = {
     "crop":      {"on": False, "mode": "auto", "l": 0, "t": 0, "r": 0, "b": 0},
@@ -30,14 +32,21 @@ FILTER_DEFAULTS = {
     "sharpen":   {"on": False, "amount": 0.8},
     "color":     {"on": False, "brightness": 0.0, "contrast": 1.0, "saturation": 1.0, "gamma": 1.0,
                   "temp": 6500, "r": 0.0, "g": 0.0, "b": 0.0},
+    "curves":    {"on": False, "preset": "none", "m": [], "r": [], "g": [], "b": []},            # 2.7: points [[x, y] …] 0 … 1
+    "lut":       {"on": False, "path": "", "strength": 100},
     "pad":       {"on": False, "l": 0, "t": 0, "r": 0, "b": 0, "color": "black"},
     "aspect":    {"on": False, "dar": "16:9"},
     "overlay":   {"on": False, "path": "", "pos": "br", "margin": 20, "opacity": 80, "size": 0},
     "pixfmt":    {"on": False, "chroma": "420", "matrix": "auto", "range": "auto"},
-    "fps":       {"mode": "auto", "interp": False, "dedup": False},
+    "fps":       {"mode": "auto", "interp": False, "dedup": False, "smooth": ""},
+    "speed":     {"on": False, "speed": 2.0, "mode": "nearest", "quality": "medium", "audio": "tempo"},   # 2.7: rate.py
 }
 VIDEO_ROWS = ("crop", "interlace", "hdr", "rotate", "deshake", "denoise", "grain", "delogo", "sharpen", "color",
-              "pad", "aspect", "overlay", "pixfmt", "fps")
+              "curves", "lut", "pad", "aspect", "overlay", "pixfmt", "fps", "speed")
+DEINT = ("bwdif", "yadif", "estdif", "w3fdif", "bwdif_cuda")
+CURVE_PRESETS = ("none", "lighter", "darker", "linear_contrast", "medium_contrast", "strong_contrast",
+                 "increase_contrast", "vintage", "cross_process", "color_negative")
+LUT_EXT = (".cube", ".3dl", ".dat", ".m3d", ".csp")
 TONEMAP_ALGOS = ("hable", "mobius", "reinhard", "clip", "linear", "gamma", "bt.2390", "spline")
 ZSCALE_ALGOS = ("hable", "mobius", "reinhard", "clip", "linear", "gamma")
 DARS = ("16:9", "4:3", "21:9", "2.35:1", "2.39:1", "1.85:1", "1:1", "9:16")
@@ -115,7 +124,25 @@ def interlace_on(job) -> bool:
     v = job.settings.get("video", {})
     src = job.info.video if job.info else None
     d = v.get("deint", "auto")
-    return d == "on" or (d == "auto" and src is not None and src.interlaced) or bool(fset(job.settings, "interlace").get("ivtc"))
+    if d == "on" or bool(fset(job.settings, "interlace").get("ivtc")):
+        return True
+    if d != "auto" or src is None:
+        return False
+    kind = scan_kind(job)                                # 2.7: what its frames show is worth more than the flag
+    return kind != "prog" if kind else src.interlaced
+
+
+def scan_kind(job) -> str:
+    """2.7: "" (not looked at, or no answer) | prog | tff | bff | tele — what detect_interlace found."""
+    s = getattr(job, "scan", None)
+    return str(s.get("kind") or "") if isinstance(s, dict) else ""
+
+
+def ivtc_on(job) -> bool:
+    """The inverse telecine: ticked, or (auto) the frames show a 3:2 telecine."""
+    if fset(job.settings, "interlace").get("ivtc"):
+        return True
+    return job.settings.get("video", {}).get("deint", "auto") == "auto" and scan_kind(job) == "tele"
 
 
 def hdr_keeps(job, enc, bits: int) -> bool:
@@ -150,6 +177,34 @@ def fps_on(job) -> bool:
     return bool(_num(v.get("fps", 0))) or f.get("mode", "auto") != "auto" or bool(f.get("interp")) or bool(f.get("dedup"))
 
 
+def curves_parts(f: dict) -> list[str]:
+    """2.7: the options of ffmpeg's curves: a ready preset and / or the points drawn."""
+    out = []
+    p = str(f.get("preset") or "none")
+    if p != "none" and p in CURVE_PRESETS:
+        out.append(f"preset={p}")
+    for k, opt in (("m", "master"), ("r", "red"), ("g", "green"), ("b", "blue")):
+        pts = curve_points(f.get(k))
+        if pts:
+            out.append(f"{opt}='" + " ".join(f"{x:g}/{y:g}" for x, y in pts) + "'")
+    return out
+
+
+def curve_points(pts) -> list[tuple[float, float]]:
+    """The points of a curve in order, inside 0 … 1, no two at one place; [] = the straight line."""
+    seen: dict[float, float] = {}
+    for p in pts or []:
+        try:
+            x, y = float(p[0]), float(p[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        seen[round(max(0.0, min(1.0, x)), 3)] = round(max(0.0, min(1.0, y)), 3)
+    out = sorted(seen.items())
+    if len(out) < 2 or all(abs(x - y) < 0.002 for x, y in out) and out[0][0] == 0 and out[-1][0] == 1:
+        return []
+    return out
+
+
 def is_on(job, name: str, enc=None, bits: int = 8) -> bool:
     if name == "interlace":
         return interlace_on(job)
@@ -168,6 +223,12 @@ def is_on(job, name: str, enc=None, bits: int = 8) -> bool:
         return _int(f.get("w")) > 0 and _int(f.get("h")) > 0
     if name == "overlay":
         return bool(f.get("path")) and os.path.isfile(f["path"])
+    if name == "curves":
+        return bool(curves_parts(f))
+    if name == "lut":
+        return bool(f.get("path")) and os.path.isfile(f["path"]) and _int(f.get("strength"), 100) > 0
+    if name == "speed":
+        return RT.on(job)
     if name == "rotate":
         return _int(f.get("angle")) % 360 != 0 or bool(f.get("hflip")) or bool(f.get("vflip"))
     if name == "pad":
@@ -293,14 +354,114 @@ def interlace_filters(job) -> list[str]:
     if not interlace_on(job):
         return []
     f = fset(job.settings, "interlace")
-    if f.get("ivtc"):                                   # telecine 3:2 → the 24 frames back
+    if ivtc_on(job):                                    # telecine 3:2 → the 24 frames back
         return ["fieldmatch=order=auto:combmatch=full", "yadif=deint=interlaced", "decimate"]
     par = f.get("parity", "auto")
     par = par if par in ("auto", "tff", "bff") else "auto"
+    if par == "auto" and scan_kind(job) in ("tff", "bff"):          # 2.7: as the frames themselves show
+        par = scan_kind(job)
     meth = f.get("method", "bwdif")
+    if meth in ("estdif", "w3fdif"):                                # 2.7
+        extra = ":filter=complex" if meth == "w3fdif" else ":interp=6p"
+        return [f"{meth}=mode={'field' if f.get('double') else 'frame'}:parity={par}:deint=all{extra}"]
+    if meth == "bwdif_cuda" and gpu_deint_ok():                     # on the NVIDIA card; not there: bwdif
+        src = job.info.video if job.info else None
+        fmt = "p010le" if src is not None and src.bits > 8 else "nv12"
+        return [f"format={fmt}", "hwupload_cuda", f"bwdif_cuda=mode={'send_field' if f.get('double') else 'send_frame'}"
+                f":parity={par}:deint=all", "hwdownload", f"format={fmt}"]
     if meth == "yadif":
         return [f"yadif=mode={'send_field' if f.get('double') else 'send_frame'}:parity={par}:deint=all"]
     return [f"bwdif=mode={'send_field' if f.get('double') else 'send_frame'}:parity={par}:deint=all"]
+
+
+_gpu_deint: bool | None = None
+
+
+def gpu_deint_ok(run=None) -> bool:
+    """2.7: does bwdif_cuda work here (an NVIDIA card, a driver, this ffmpeg)? Tried once on a tiny picture."""
+    global _gpu_deint
+    if _gpu_deint is None or run is not None:
+        from . import ff
+        exe = ff.ffmpeg()
+        ok = False
+        if exe:
+            try:
+                r = (run or ff.run)([exe, "-hide_banner", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                                     "testsrc=s=320x240:r=25:d=0.2", "-vf",
+                                     "format=nv12,hwupload_cuda,bwdif_cuda,hwdownload,format=nv12", "-f", "null", "-"], 30)
+                ok = r.returncode == 0
+            except Exception:                             # noqa: BLE001
+                ok = False
+        if run is not None:
+            return ok
+        _gpu_deint = ok
+    return _gpu_deint
+
+
+# ── 2.7: interlaced or not — by the frames, not by the flag ──
+_IDET_M = re.compile(r"Multi frame detection:\s*TFF:\s*(\d+)\s*BFF:\s*(\d+)\s*Progressive:\s*(\d+)\s*Undetermined:\s*(\d+)")
+_IDET_R = re.compile(r"Repeated Fields:\s*Neither:\s*(\d+)\s*Top:\s*(\d+)\s*Bottom:\s*(\d+)")
+
+
+def scan_verdict(tff: int, bff: int, prog: int, neither: int, repeated: int, fps: float) -> dict:
+    """idet's counts of all the moments → {kind: prog | tff | bff | tele | "", tff, bff, prog, rep}. Nothing moved
+    enough to tell: kind ""."""
+    known = tff + bff + prog
+    out = {"kind": "", "tff": tff, "bff": bff, "prog": prog, "rep": repeated}
+    if known < 12:
+        return out
+    # interlaced frames all begin with the same field; as many of the one as of the other is only fine detail moving
+    comb = abs(tff - bff) / known
+    rep = repeated / max(1, neither + repeated)
+    one = max(tff, bff) / max(1, tff + bff)
+    if 29 < fps < 30.5 and rep > 0.25 and comb > 0.1:
+        out["kind"] = "tele"                              # 3:2 pulldown: a field is repeated in 2 frames of 5
+    elif comb > 0.35 or (comb > 0.12 and one > 0.9):      # or a mix: some of the film is combed
+        out["kind"] = "tff" if tff >= bff else "bff"
+    else:
+        out["kind"] = "prog"
+    return out
+
+
+def detect_interlace(ffmpeg: str, src_path: str, duration: float, fps: float, points: int = 0, run=None) -> dict | None:
+    """idet over 100 frames at several moments of the film. None: the file could not be read."""
+    if run is None:
+        from .ff import run
+    from .ff import inp
+    dur = max(0.0, duration)
+    n = points or (8 if dur > 120 else 4 if dur > 20 else 1)
+    moments = [dur * (0.08 + 0.84 * i / max(1, n - 1)) for i in range(n)] if n > 1 else [0.0]
+
+    def one(at: float):
+        try:
+            r = run([ffmpeg, "-hide_banner", "-nostdin", "-ss", f"{at:.2f}", *inp(src_path), "-map", "0:v:0", "-an",
+                     "-sn", "-dn", "-frames:v", "100", "-vf", "idet", "-f", "null", "-"], 90)
+        except Exception:                                 # noqa: BLE001
+            return None
+        m, q = _IDET_M.findall(r.stderr or ""), _IDET_R.findall(r.stderr or "")
+        return ([int(x) for x in m[-1]], [int(x) for x in q[-1]] if q else [0, 0, 0]) if m else None
+    with concurrent.futures.ThreadPoolExecutor(3) as ex:
+        got = [x for x in ex.map(one, moments) if x]
+    if not got:
+        return None
+    m = [sum(g[0][i] for g in got) for i in range(4)]
+    q = [sum(g[1][i] for g in got) for i in range(3)]
+    return scan_verdict(m[0], m[1], m[2], q[0], q[1] + q[2], fps)
+
+
+SCAN_CODECS = ("mpeg2video", "mpeg1video", "dvvideo", "vc1")
+SCAN_FILES = (".ts", ".m2ts", ".mts", ".m2t", ".vob", ".mpg", ".mpeg", ".dv")
+
+
+def scan_wanted(job) -> bool:
+    """Is it worth looking (deinterlacing on «auto»): the file says it is interlaced, or comes from where the flag
+    is often missing or wrong — DVD, TV, a camera. No more than 1080 lines, 60 fps."""
+    v = job.settings.get("video", {})
+    src = job.info.video if job.info is not None and not job.info.error else None
+    if src is None or v.get("mode", "encode") != "encode" or v.get("deint", "auto") != "auto" or \
+            fset(job.settings, "interlace").get("ivtc") or src.height > 1088 or src.fps > 60.5 or job.images:
+        return False
+    return src.interlaced or src.codec in SCAN_CODECS or job.src.lower().endswith(SCAN_FILES)
 
 
 def delogo_filter(job) -> list[str]:
@@ -420,6 +581,50 @@ def color_filters(job) -> list[str]:
     return color_parts(fset(job.settings, "color")) if is_on(job, "color") else []
 
 
+# ── 2.7: curves and LUT — in RGB, there and back with the film's own matrix ──
+SWS_MATRIX = {"bt709": "bt709", "bt601": "bt601", "bt601-625": "bt601", "bt2020": "bt2020"}
+
+
+def rgb_filters(job, enc, bits: int) -> list[str]:
+    """Curves, then the LUT, on 10 bit RGB. swscale is told the matrix and the range both ways (left to itself an
+    older one takes BT.601: the colours of an HD film would shift)."""
+    inner = []
+    if is_on(job, "curves"):
+        inner.append("curves=" + ":".join(curves_parts(fset(job.settings, "curves"))))
+    if is_on(job, "lut"):
+        f = fset(job.settings, "lut")
+        path = f["path"]
+        lut = f"{'lut1d' if lut_is_1d(path) else 'lut3d'}=file={escape_path(path)}"
+        s = max(0, min(100, _int(f.get("strength"), 100)))
+        if s >= 100:
+            inner.append(lut)
+        else:
+            inner.append(f"split[lta][ltb];[ltb]{lut}[ltc];[lta][ltc]blend=all_expr='A*{1 - s / 100:g}+B*{s / 100:g}'")
+    if not inner:
+        return []
+    src = job.info.video
+    toned = tonemap_on(job, enc, bits)
+    m = SWS_MATRIX["bt709" if toned else source_matrix(job)]
+    rng = "pc" if src.color.get("color_range") == "pc" and not toned else "tv"
+    ch = chroma(job, enc)
+    deep = bits > 8 or (src.bits > 8 and not toned)
+    back = "setparams=" + ":".join(f"{o}={'bt709' if toned else src.color.get(k) or 'unknown'}" for o, k in (
+        ("colorspace", "color_space"), ("color_primaries", "color_primaries"), ("color_trc", "color_transfer")))
+    return [f"scale=in_color_matrix={m}:in_range={rng}:out_range=pc:flags=bicubic+accurate_rnd+full_chroma_int",
+            "format=gbrp10le"] + inner + \
+        [f"scale=out_color_matrix={m}:in_range=pc:out_range={rng}:flags=bicubic+accurate_rnd+full_chroma_int",
+         f"format=yuv{ch}p{'10le' if deep else ''}", back]
+
+
+def lut_is_1d(path: str) -> bool:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            head = f.read(4096).upper()
+    except OSError:
+        return False
+    return "LUT_1D_SIZE" in head and "LUT_3D_SIZE" not in head
+
+
 def sharpen_filter(job) -> list[str]:
     if not is_on(job, "sharpen"):
         return []
@@ -445,8 +650,8 @@ def fps_filters(job, enc=None) -> list[str]:
     out = []
     if f.get("dedup"):
         out.append("mpdecimate")
-    if fps and f.get("interp") and not gif:
-        out.append(f"minterpolate=fps={fps:g}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1")
+    if RT.special(job) and not (gif and not RT.on(job)):               # 2.7: another speed, a smooth rate
+        out += RT.filters(job, enc)
     elif fps and src is not None and (f.get("mode") == "cfr" or not src.fps or fps < src.fps - 0.01):
         out.append(f"fps={ntsc(fps)}")
     return out
@@ -563,13 +768,15 @@ def color_tags(job, enc, bits: int) -> list[str]:
         return ["-colorspace", sp, "-color_primaries", prim, "-color_trc", trc, "-color_range", tm[1]]
     if tonemap_on(job, enc, bits):
         return ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]
+    if job.images:                                       # 2.7: images.source_filters made them BT.709
+        return ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]
     return []
 
 
 # ── sound ────────────────────────────────────────────────────
 def audio_on(cfg: dict) -> bool:
     """Any of the sound filters (or a layout / normalisation) asks for the track to be encoded."""
-    return bool(_int(cfg.get("delay")) or abs(_num(cfg.get("gain"))) > 0.01 or _int(cfg.get("rate"))
+    return bool(cfg.get("speed_k", 1.0) != 1.0 or _int(cfg.get("delay")) or abs(_num(cfg.get("gain"))) > 0.01 or _int(cfg.get("rate"))
                 or _int(cfg.get("abits")) or cfg.get("channels", "keep") != "keep" or cfg.get("normalize"))
 
 
@@ -593,6 +800,7 @@ def audio_filters(cfg: dict, codec: str, src_rate: int, src_ch: int = 0, layout:
         out.append(f"adelay=delays={d}:all=1")
     elif d < 0:
         out += [f"atrim=start={-d / 1000:g}", "asetpts=PTS-STARTPTS"]
+    out += RT.sound_filters(cfg.get("speed_k", 1.0), cfg.get("speed_a", ""), src_rate)            # 2.7
     g = _num(cfg.get("gain"))
     if abs(g) > 0.01:
         out.append(f"volume={g:g}dB")
@@ -751,4 +959,5 @@ def needed_filters() -> tuple[str, ...]:
             "libplacebo", "transpose", "hflip", "vflip", "deshake", "vidstabdetect", "vidstabtransform", "hqdn3d",
             "nlmeans", "pad", "setdar", "eq", "colortemperature", "colorbalance", "unsharp", "noise", "fps",
             "minterpolate", "mpdecimate", "overlay", "colorchannelmixer", "colorspace", "adelay", "atrim", "volume",
-            "loudnorm", "aresample")
+            "loudnorm", "aresample", "estdif", "w3fdif", "idet", "curves", "lut3d", "lut1d", "split", "blend",   # 2.7
+            "setparams", "tmix", "framerate", "tpad", "trim", "setpts", "atempo", "asetrate")

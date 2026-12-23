@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QF
                                QHBoxLayout, QLabel, QLineEdit, QSpinBox, QToolButton, QVBoxLayout, QWidget)
 
 from . import filters as F
+from . import rate as RT
 from . import style
 from .i18n import t
 
@@ -17,8 +18,9 @@ from .i18n import t
 SPECS: dict[str, list] = {
     "crop": [("mode", "combo", ("auto", "manual")), ("l", "int", (0, 4000, 2)), ("t", "int", (0, 4000, 2)),
              ("r", "int", (0, 4000, 2)), ("b", "int", (0, 4000, 2)), ("detect", "button", None)],
-    "interlace": [("video.deint", "combo", ("auto", "on", "off")), ("method", "combo", ("bwdif", "yadif")),
-                  ("parity", "combo", ("auto", "tff", "bff")), ("double", "check", None), ("ivtc", "check", None)],
+    "interlace": [("video.deint", "combo", ("auto", "on", "off")), ("method", "combo", F.DEINT),
+                  ("parity", "combo", ("auto", "tff", "bff")), ("double", "check", None), ("ivtc", "check", None),
+                  ("scan", "button", None)],
     "hdr": [("mode", "combo", ("auto", "on", "off")), ("engine", "combo", ("zscale", "libplacebo")),
             ("algo", "combo", F.TONEMAP_ALGOS), ("peak", "int", (50, 1000, 10))],
     "rotate": [("angle", "combo", (0, 90, 180, 270)), ("hflip", "check", None), ("vflip", "check", None)],
@@ -32,6 +34,8 @@ SPECS: dict[str, list] = {
               ("saturation", "float", (0.0, 3.0, 0.05)), ("gamma", "float", (0.1, 10.0, 0.05)),
               ("temp", "int", (1000, 40000, 100)), ("r", "float", (-1.0, 1.0, 0.05)),
               ("g", "float", (-1.0, 1.0, 0.05)), ("b", "float", (-1.0, 1.0, 0.05)), ("reset", "button", None)],
+    "curves": [("preset", "combo", F.CURVE_PRESETS), ("points", "curves", None)],                    # 2.7
+    "lut": [("path", "file", None), ("strength", "int", (0, 100, 5))],
     "pad": [("l", "int", (0, 4000, 2)), ("t", "int", (0, 4000, 2)), ("r", "int", (0, 4000, 2)),
             ("b", "int", (0, 4000, 2)), ("color", "combo", ("black", "white", "gray"))],
     "aspect": [("dar", "edit_combo", F.DARS)],
@@ -40,15 +44,25 @@ SPECS: dict[str, list] = {
     "pixfmt": [("video.bits", "combo", ("auto", "8", "10")), ("chroma", "combo", ("420", "422", "444")),
                ("matrix", "combo", F.MATRICES), ("range", "combo", ("auto", "tv", "pc"))],
     "fps": [("video.fps", "fps", (0, 15, 23.976, 24, 25, 29.97, 30, 48, 50, 59.94, 60)),
-            ("mode", "combo", ("auto", "cfr", "vfr")), ("interp", "check", None), ("dedup", "check", None)],
+            ("smooth", "combo", RT.SMOOTH), ("mode", "combo", ("auto", "cfr", "vfr")), ("dedup", "check", None)],
+    "speed": [("preset", "speeds", None), ("speed", "speed", None), ("mode", "combo", RT.MODES),     # 2.7
+              ("quality", "combo", RT.QUALITY), ("audio", "combo", RT.AUDIO)],
 }
-NEEDS_PARAMS = {"delogo", "overlay", "rotate", "pad", "color", "aspect"}   # switching on opens the ⚙ window
+NEEDS_PARAMS = {"delogo", "overlay", "rotate", "pad", "color", "aspect", "curves", "lut", "speed"}   # switching on opens the ⚙ window
 
 
 def get_value(st: dict, name: str, key: str):
     if key.startswith("video."):
         return st.get("video", {}).get(key[6:], {"deint": "auto", "fps": 0, "bits": "auto"}.get(key[6:]))
-    return F.fset(st, name).get(key, F.FILTER_DEFAULTS[name].get(key))
+    f = F.fset(st, name)
+    if (name, key) == ("fps", "smooth"):
+        return f.get("smooth") or ("flow" if f.get("interp") else "off")          # «interp»: the tick before 2.7
+    return f.get(key, F.FILTER_DEFAULTS[name].get(key))
+
+
+def speed_text(k: float) -> str:
+    """0.5 → «0.5×»; 0.95904… → «0.95904×»."""
+    return f"{RT.exact(float(k or 1)):.5f}".rstrip("0").rstrip(".") + "×"
 
 
 def opt_label(name: str, key: str, value) -> str:
@@ -68,8 +82,8 @@ def opt_label(name: str, key: str, value) -> str:
         return {"bt709": "BT.709", "bt601": "BT.601", "bt2020": "BT.2020"}[value]
     if k == "range" and value != "auto":
         return {"tv": t("f_range_tv"), "pc": t("f_range_pc")}[value]
-    if k == "method" and value in ("bwdif", "yadif"):
-        return value
+    if k == "method" and value in F.DEINT:
+        return {"bwdif_cuda": "bwdif_cuda (NVIDIA)"}.get(value, value)
     key2 = f"f_{name}_{k}_{value}"
     s = t(key2)
     if s != key2:
@@ -92,6 +106,10 @@ def row_state(name: str, st: dict, job=None, enc=None, bits: int = 8) -> tuple[b
         if not on:
             return False, t("f_off")
         meth = f.get("method", "bwdif") + (" ×2" if f.get("double") else "")
+        kind = F.scan_kind(job) if job is not None else ""         # 2.7: by the frames
+        if d == "auto" and kind:
+            return True, t("f_auto") + " · " + (t("f_ivtc_short") if kind == "tele" else t("f_scan_row_prog")
+                                                if kind == "prog" else f"{meth} · {t('f_scan_row_' + kind)}")
         if d == "auto":
             if src is None:
                 return True, t("f_auto") + " · " + meth
@@ -111,15 +129,16 @@ def row_state(name: str, st: dict, job=None, enc=None, bits: int = 8) -> tuple[b
         return True, t("f_not_needed")
     if name == "fps":
         on = F.fps_on(job) if job is not None else (bool(float(v.get("fps", 0) or 0)) or f.get("mode", "auto") != "auto"
-                                                    or bool(f.get("interp")) or bool(f.get("dedup")))
+                                                    or bool(f.get("dedup")))
         if not on:
             return False, t("as_source")
         fps = float(v.get("fps", 0) or 0)
         bits_ = [f"{fps:g} fps" if fps else t("as_source")]
         if f.get("mode", "auto") != "auto":
             bits_.append(f["mode"].upper())
-        if f.get("interp") and fps:
-            bits_.append(t("f_interp_short"))
+        sm = get_value(st, name, "smooth")
+        if sm != "off" and fps:
+            bits_.append(t("f_interp_short") if sm == "flow" else t(f"f_smooth_{sm}_short"))
         if f.get("dedup"):
             bits_.append(t("f_dedup_short"))
         return True, " · ".join(bits_)
@@ -180,6 +199,22 @@ def row_state(name: str, st: dict, job=None, enc=None, bits: int = 8) -> tuple[b
     if name == "color":
         parts = F.color_parts(f)
         return True, (" · ".join(p.split("=", 1)[0] for p in parts)) if parts else t("f_neutral")
+    if name == "curves":
+        parts = [opt_label(name, "preset", f["preset"])] if f.get("preset", "none") != "none" else []
+        parts += [t("f_curves_ch_" + k) for k in ("m", "r", "g", "b") if F.curve_points(f.get(k))]
+        return True, " · ".join(parts) or t("f_neutral")
+    if name == "lut":
+        p = f.get("path") or ""
+        if not p:
+            return True, t("f_lut_pick")
+        miss = "" if os.path.isfile(p) else " ⚠ " + t("f_overlay_missing")
+        return True, os.path.basename(p) + ("" if int(f.get("strength", 100)) >= 100 else f" · {f.get('strength')}%") + miss
+    if name == "speed":
+        k = float(f.get("speed") or 1)
+        copied = v.get("mode", "encode") == "copy"
+        m = "pts" if copied else f.get("mode", "nearest")
+        text = f"{speed_text(k)} · {t('f_speed_copy_short') if copied else opt_label(name, 'mode', m)}"
+        return True, text + (" · " + t("f_speed_mute_short") if f.get("audio") == "off" else "")
     if name == "pad":
         return True, f"{f.get('l')} · {f.get('t')} · {f.get('r')} · {f.get('b')} · {opt_label(name, 'color', f.get('color'))}"
     if name == "aspect":
@@ -249,10 +284,45 @@ class FilterRows(QWidget):
             self.values[name].setText(text)
             self.values[name].setToolTip(text)
             for w in (cb, self.gears[name]):
-                w.setEnabled(enabled)
+                w.setEnabled(enabled or name == "speed")          # 2.7: a copied film and a sound can go faster too
 
 
 # ── the ⚙ window of a filter ─────────────────────────────────
+class SpeedBox(QDoubleSpinBox):
+    """2.7: 0.1 … 16; the wheel and the arrows go by 0.05 below 2, by 0.25 above."""
+
+    def __init__(self):
+        super().__init__()
+        self.setDecimals(5)
+        self.setRange(RT.SPEED_MIN, RT.SPEED_MAX)
+        self.setSuffix("×")
+        self.setKeyboardTracking(False)
+
+    def textFromValue(self, v: float) -> str:
+        s = f"{v:.5f}".rstrip("0").rstrip(".")
+        return s.replace(".", self.locale().decimalPoint())
+
+    def valueFromText(self, s: str) -> float:
+        try:
+            return float(s.replace("×", "").replace("x", "").replace(",", ".").strip())
+        except ValueError:
+            return self.value()
+
+    def validate(self, s: str, pos: int):
+        from PySide6.QtGui import QValidator
+        x = s.replace("×", "").replace(",", ".").strip()
+        try:
+            v = float(x)
+        except ValueError:
+            return (QValidator.State.Intermediate if x in ("", ".") else QValidator.State.Invalid), s, pos
+        return (QValidator.State.Acceptable if RT.SPEED_MIN <= v <= RT.SPEED_MAX else QValidator.State.Intermediate), s, pos
+
+    def stepBy(self, n: int):
+        v = self.value()
+        step = 0.05 if v < 2 or (v == 2 and n < 0) else 0.25
+        self.setValue(round((round(v / step) + n) * step, 5))
+
+
 class FilterDialog(QDialog):
     """The settings of one filter; every change goes out at once (edited), buttons as action."""
     edited = Signal(str, str, object)      # filter, key ("video.x" for the 1.0 keys), value
@@ -262,7 +332,7 @@ class FilterDialog(QDialog):
         super().__init__(parent)
         self.name = name
         self.setWindowTitle(t("f_" + name))
-        self.setMinimumWidth(460)
+        self.setMinimumWidth(560 if name == "curves" else 460)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 14, 18, 14)
         head = QLabel(t("f_" + name))
@@ -310,6 +380,31 @@ class FilterDialog(QDialog):
                 wdg.setDecimals(2)
                 wdg.setKeyboardTracking(False)
                 wdg.valueChanged.connect(lambda x, k=key: self._out(k, round(float(x), 3)))
+            elif kind == "speed":
+                wdg = SpeedBox()
+                wdg.valueChanged.connect(lambda x, k=key: self._out(k, RT.exact(round(float(x), 5))))
+            elif kind == "speeds":
+                wdg = QWidget()
+                row = QHBoxLayout(wdg)
+                row.setContentsMargins(0, 0, 0, 0)
+                row.setSpacing(4)
+                box = QComboBox()
+                box.activated.connect(lambda i, b=box: self.action.emit(self.name, f"preset:{b.itemData(i)}"))
+                row.addWidget(box, 1)
+                for icon, act in (("fa6s.plus", "preset_add"), ("fa6s.trash-can", "preset_del")):
+                    b = QToolButton()
+                    b.setObjectName("ctl")
+                    b.setIcon(style.icon(icon, style.ICON))
+                    b.setToolTip(t("f_speed_" + act))
+                    b.clicked.connect(lambda _c=False, a=act: self.action.emit(self.name, a))
+                    row.addWidget(b)
+                    setattr(wdg, act, b)
+                wdg.box = box
+            elif kind == "curves":
+                from .curves_ui import CurveEdit
+                wdg = CurveEdit()
+                wdg.changed.connect(lambda ch, pts: self._out(ch, pts))
+                label = None
             elif kind == "check":
                 wdg = QCheckBox(label)
                 label = ""
@@ -334,11 +429,14 @@ class FilterDialog(QDialog):
                 wdg.setText("  " + label)
                 wdg.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
                 wdg.setIcon(style.icon({"detect": "fa6s.crop-simple", "draw": "fa6s.pen-to-square",
-                                        "reset": "fa6s.rotate-left"}.get(key, "fa6s.play"), style.ICON))
+                                        "reset": "fa6s.rotate-left", "scan": "fa6s.magnifying-glass"}.get(key, "fa6s.play"), style.ICON))
                 wdg.clicked.connect(lambda _c=False, k=key: self.action.emit(self.name, k))
                 label = ""
             self.w[key] = wdg
-            form.addRow(label, wdg)
+            if label is None:                                    # the whole width
+                form.addRow(wdg)
+            else:
+                form.addRow(label, wdg)
         self.note = QLabel()
         self.note.setObjectName("hint")
         self.note.setWordWrap(True)
@@ -361,15 +459,41 @@ class FilterDialog(QDialog):
         self._out(key, float(val) if val else 0)
 
     def _pick(self, key: str, ed: QLineEdit):
-        path, _ = QFileDialog.getOpenFileName(self, t("f_" + self.name), os.path.dirname(ed.text()),
-                                              t("f_overlay_files") + " (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff)")
+        what = t("f_lut_files") + " (" + " ".join("*" + e for e in F.LUT_EXT) + ")" if self.name == "lut" else \
+            t("f_overlay_files") + " (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff)"
+        path, _ = QFileDialog.getOpenFileName(self, t("f_" + self.name), os.path.dirname(ed.text()), what)
         if path:
             ed.setText(path)
             self._out(key, path)
 
+    def set_presets(self, own: list):
+        """2.7: the speeds to choose from: the ready ones, then the user's own [name, speed, mode, quality, audio]."""
+        box = self.w["preset"].box
+        cur = box.currentData()
+        box.clear()
+        box.addItem(t("f_speed_preset_pick"), "")
+        for i, _v in RT.PRESETS:
+            box.addItem(t("f_speed_p_" + i), i)
+        for n, p in enumerate(own):
+            box.addItem(f"{p[0]} — {speed_text(p[1])}", f"own{n}")
+        box.setCurrentIndex(max(0, box.findData(cur)))
+        self.own = own
+
+    def _match_preset(self, f: dict):
+        """The preset the numbers are, if any."""
+        box = self.w["preset"].box
+        k = RT.exact(float(f.get("speed") or 1))
+        hit = next((f"own{n}" for n, p in enumerate(getattr(self, "own", []))
+                    if [p[1], *p[2:]] == [k, f.get("mode"), f.get("quality"), f.get("audio")]), "") or \
+            next((i for i, v in RT.PRESETS if v == k), "")
+        box.setCurrentIndex(max(0, box.findData(hit)))
+        self.w["preset"].preset_del.setEnabled(hit.startswith("own"))
+
     def load(self, st: dict, note: str = "", enabled: dict | None = None):
         self._loading = True
         try:
+            if self.name == "speed":
+                self._match_preset(F.fset(st, "speed"))
             for key, kind, _opts in SPECS[self.name]:
                 wdg = self.w[key]
                 val = get_value(st, self.name, key)
@@ -391,8 +515,10 @@ class FilterDialog(QDialog):
                         wdg.setEditText(f"{v:g}")
                 elif kind == "int":
                     wdg.setValue(int(val or 0))
-                elif kind == "float":
+                elif kind in ("float", "speed"):
                     wdg.setValue(float(val or 0))
+                elif kind == "curves":
+                    wdg.load(F.fset(st, self.name))
                 elif kind == "check":
                     wdg.setChecked(bool(val))
                 elif kind == "file":
@@ -403,6 +529,11 @@ class FilterDialog(QDialog):
             self.note.setVisible(bool(note))
         finally:
             self._loading = False
+        lay = self.layout()                                      # 2.7: a longer note must not squeeze the rows
+        lay.activate()
+        need = max(lay.totalHeightForWidth(self.width()), lay.totalMinimumSize().height())
+        if self.height() < need:
+            self.resize(self.width(), need)
 
 
 # ── over the picture ─────────────────────────────────────────

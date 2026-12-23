@@ -255,6 +255,11 @@ class MpvView(QWidget):
                 pass
         self.listening, self._aid0 = "", None
         self.player.pause = True
+        if path.startswith("mf://") and self.mf_fps:
+            try:
+                self.player["mf-fps"] = float(self.mf_fps)
+            except Exception:
+                pass
         self.player.play(path)
 
     def unload(self):
@@ -298,8 +303,45 @@ class MpvView(QWidget):
             self.player.pause = True
 
     def set_mute(self, on: bool):
+        self.muted = bool(on)
         if not self.dead:
-            self.player.mute = bool(on)
+            self.player.mute = self.muted or self.speed[1] == "off"
+
+    # ── 2.7: the speed and the colours of the result ──────────
+    muted = False
+    speed = (1.0, "")                            # times faster, the sound: tempo | pitch | off | ""
+    look = ""                                    # the ffmpeg filters of the colours, "" = none
+    mf_fps = 0.0                                 # a list of pictures: how many a second
+
+    def set_speed(self, k: float, how: str = "tempo"):
+        """Play k times faster, the sound as in the result: its pitch kept, moved, or no sound."""
+        if self.dead or (k, how) == self.speed:
+            return
+        self.speed = (k, how)
+        try:
+            self.player.speed = max(0.1, min(16.0, float(k)))
+            self.player["audio-pitch-correction"] = how != "pitch"
+            self.player.mute = self.muted or how == "off"
+        except Exception:
+            pass
+
+    def set_look(self, graph: str):
+        """The colour filters of the result (curves, LUT, brightness …) on the preview."""
+        if self.dead or graph == self.look:
+            return
+        self.look = graph
+        self._set_vf()
+
+    def _set_vf(self):
+        """The preview's video filters: the crop (only where libmpv has no video-crop) and the colours."""
+        vf = [crop_filter(self.crop)] if self.crop and self.crop_by == "vf" else []
+        if self.look:
+            vf.append(f"lavfi=graph=%{len(self.look.encode('utf-8'))}%{self.look}")
+        try:
+            self.player["hwdec"] = "no" if vf else "auto-safe"     # filters cannot take frames of the graphics card
+            self.player["vf"] = ",".join(vf)
+        except Exception:
+            pass
 
     # ── 2.1: the picture as the result will be ────────────────
     crop = None                                  # (x, y, w, h) of the source shown, None = the whole frame
@@ -330,15 +372,7 @@ class MpvView(QWidget):
                 return
             except Exception:                    # no such property: an older libmpv
                 self.crop_by = "vf"
-        try:
-            if rect:
-                self.player["hwdec"] = "no"
-                self.player["vf"] = crop_filter(rect)
-            else:
-                self.player["vf"] = ""
-                self.player["hwdec"] = "auto-safe"
-        except Exception:
-            pass
+        self._set_vf()
 
     def _check_crop(self, tries: int):
         """libmpv 0.37 sometimes misses a video-crop set while the previous one is still being applied (several
@@ -534,6 +568,12 @@ class FramePreview(QWidget):
 
     crop = None
     crop_by = "ffmpeg"
+
+    def set_speed(self, k: float, how: str = "tempo"):           # 2.7: stills only
+        pass
+
+    def set_look(self, graph: str):
+        pass
 
     def set_crop(self, rect):
         """2.1: the still frames cut as the result will be (x, y, w, h of the source) or whole (None)."""

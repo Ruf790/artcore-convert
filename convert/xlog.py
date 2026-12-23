@@ -531,6 +531,18 @@ def build(j, J, lines: list[str], kinds: list[tuple[str, float]], *, started: fl
         if af:
             L.append(f" Filters:     {af}")
         L.append(LINE)
+    from . import rate as RT
+    if j.images:                                            # 2.7
+        L.append(f"Pictures: {j.images.get('n')}, {float(j.images.get('fps') or 0):.6g} a second, "
+                 f"from {j.images.get('folder')}" + (", brought to one size" if j.images.get("mixed") else ""))
+        L.append(LINE)
+    if RT.on(j):
+        L.append(f"Speed: {RT.text(j)}")
+        L.append(LINE)
+    if (j.scan or {}).get("kind") and j.info is not None:
+        L.append("Frames looked at: {kind} (TFF {tff}, BFF {bff}, progressive {prog})".format(
+            **{"tff": 0, "bff": 0, "prog": 0, **j.scan}))
+        L.append(LINE)
     if pl.get("burn") is not None:                          # 2.0: subtitles burnt into the picture
         from . import hardsub as HS
         L.append(f"Burnt-in subtitles: {HS.describe(pl['burn'])}")

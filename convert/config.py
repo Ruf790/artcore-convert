@@ -22,6 +22,7 @@ DEFAULTS = {
     # output
     "out_mode":      "source",      # source = next to the source file | folder = out_dir
     "out_dir":       "",
+    "speed_presets": [],            # 2.7: the user's own speeds: [name, speed, mode, quality, audio]
     "out_suffix":    "_convert",    # name.mkv → name_convert.mkv
     "name_template": "",            # 1.8: «{title} ({year}) {res} {vcodec}» … ("" = name + suffix)
     "overwrite":     False,         # else name_convert (2).mkv

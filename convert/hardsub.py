@@ -28,6 +28,7 @@ import tempfile
 from dataclasses import dataclass
 
 from . import filters as F
+from . import rate as RT
 from .probe import Stream
 
 HS_DEFAULT = {"font": "Arial", "size": 54, "outline": 3, "shadow": 1, "pos": "bottom", "margin": 50,
@@ -357,6 +358,9 @@ def text_filters(job, b: Burn, canvas: bool = False, work_dir: str | None = None
     """libass on the frames: to the subtitles' time, the subtitles filter (one per joined file for a stream of the
     source), back to the result's time."""
     pre, post = shift_filters(time_map(job, b))
+    if RT.on(job):                                        # 2.7: back to the times before the speed, and forth
+        k = f"{RT.factor(job):.12g}"
+        pre, post = ["settb=1/1000000", f"setpts=PTS*{k}"] + pre, post + [f"setpts=PTS/{k}"]
     style = force_style(job.settings) if not b.ass else ""
     fonts = fonts_dir(job, b, work_dir)
 
@@ -473,7 +477,7 @@ def geometry(job, enc, cw: int, ch: int) -> list[str]:
 def bitmap_chain(job, enc, bits: int, b: Burn) -> list[str]:
     """The subtitle pictures (RGBA) → the result's frame, HDR brought down, in the picture's YUV."""
     cw, ch = canvas_size(job, b)
-    out = ["format=rgba"] + geometry(job, enc, cw, ch)
+    out = ([f"setpts=PTS/{RT.factor(job):.12g}"] if RT.on(job) else []) + ["format=rgba"] + geometry(job, enc, cw, ch)
     hk = hdr_kind(job, enc, bits)
     if hk:
         out += hdr_lut(hk, hset(job.settings)["nits"])
