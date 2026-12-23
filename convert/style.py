@@ -109,6 +109,16 @@ def _icon_png(name: str, color: str, file: str, px: int = 12) -> str:
     return path.replace("\\", "/")
 
 
+def qt_palette():
+    """The colours no style sheet reaches: links in texts."""
+    from PySide6.QtGui import QPalette
+    from PySide6.QtWidgets import QApplication
+    p = QApplication.palette()
+    p.setColor(QPalette.Link, QColor(RUN))
+    p.setColor(QPalette.LinkVisited, QColor(RUN))
+    return p
+
+
 def section_css() -> str:
     """The grey header of a block (a track, the filters …) — a light bar in the classic look."""
     if LOOK == "classic":
@@ -294,6 +304,8 @@ QComboBox QAbstractItemView {{ background: {PANEL}; border: 1px solid {BORDER}; 
 QScrollBar:vertical {{ background: transparent; width: 8px; margin: 0; }}
 QScrollBar::handle:vertical {{ background: {SCROLL}; border-radius: 4px; min-height: 30px; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+QTreeView::indicator {{ width: 13px; height: 13px; border-radius: 2px; border: 1px solid {MUTED}; background: {PANEL2}; }}
+QTreeView::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; image: url(%CHECK%); }}
 QTreeWidget#playlist {{ background: {PANEL}; border: 1px solid {BORDER}; border-radius: 12px; outline: none;
                         alternate-background-color: {ALT}; padding: 4px; }}
 QTreeWidget#playlist::item {{ padding: 5px 4px; border: none; }}

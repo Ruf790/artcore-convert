@@ -7,8 +7,8 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import QRect, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QIcon, QKeySequence, QPainter, QPen
+from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QKeySequence, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
                                QDoubleSpinBox, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
                                QLineEdit, QMenu, QMenuBar, QPlainTextEdit, QProgressBar, QRadioButton, QScrollArea,
@@ -96,6 +96,14 @@ def _scroll(inner: QWidget) -> QScrollArea:
     return sa
 
 
+class ElideBox(QComboBox):
+    """A combo box whose long text ends in «…» (under a style sheet Qt just cuts it)."""
+
+    def initStyleOption(self, opt):
+        super().initStyleOption(opt)
+        opt.currentText = opt.fontMetrics.elidedText(opt.currentText, Qt.ElideRight, self.width() - 36)
+
+
 class SmallDialog(QDialog):
     """A settings window opened from a ⚙ button (the codec / format options open this way)."""
 
@@ -131,6 +139,7 @@ class TaskCard(QStyledItemDelegate):
         if j is None:
             return
         r = option.rect.adjusted(0, 0, 0, -1)
+        rad = 3 if style.LOOK == "classic" else 8
         p.save()
         p.setRenderHint(QPainter.Antialiasing)
         sel = bool(option.state & QStyle.State_Selected)
@@ -138,32 +147,44 @@ class TaskCard(QStyledItemDelegate):
             p.fillRect(r, QColor(style.CARD_SEL))
         elif option.state & QStyle.State_MouseOver:
             p.fillRect(r, QColor(style.PANEL2))
-        tw = int(r.height() * 16 / 9 * 0.62)
-        thumb = QRect(r.left(), r.top(), tw, r.height())
-        p.fillRect(thumb, QColor("#000000"))
+        if sel:
+            p.fillRect(QRect(r.left(), r.top(), 3, r.height()), QColor(style.ACCENT))
+        th = r.height() - 30                                              # a whole 16:9 picture, not a cut-out of it
+        thumb = QRect(r.left() + 10, r.top() + 15, th * 16 // 9, th)
+        shape = QPainterPath()
+        shape.addRoundedRect(QRectF(thumb), rad, rad)
+        p.fillPath(shape, QColor("#000000"))
         pm = win.thumbs.get(j.uid)
         if pm is not None and not pm.isNull():
-            sc = pm.scaled(thumb.size(), Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-            sx, sy = (sc.width() - thumb.width()) // 2, (sc.height() - thumb.height()) // 2
-            p.drawPixmap(thumb, sc, QRect(sx, sy, thumb.width(), thumb.height()))
+            k = p.device().devicePixelRatioF()
+            sc = pm.scaled(thumb.size() * k, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            sc.setDevicePixelRatio(k)
+            p.setClipPath(shape)
+            p.drawPixmap(QPointF(thumb.x() + (thumb.width() - sc.width() / k) / 2,
+                                 thumb.y() + (thumb.height() - sc.height() / k) / 2), sc)
+            p.setClipping(False)
         elif j.info is not None and j.info.video is None and not j.info.error:
             p.drawPixmap(thumb.center().x() - 16, thumb.center().y() - 16,
                          style.icon("fa6s.music", style.MUTED).pixmap(32, 32))
         fg = QColor(style.CARD_SEL_FG) if sel else QColor(style.TEXT)
         mut = QColor(style.CARD_SEL_MUT) if sel else QColor(style.MUTED)
         light_sel = sel and QColor(style.CARD_SEL).lightness() > 160      # classic: light blue, dark text
-        x0, x1 = thumb.right() + 8, r.right() - 6
-        fm = p.fontMetrics()
+        x0, x1 = thumb.right() + 11, r.right() - 11
         f = QFont(option.font)
-        f.setBold(j.status in ("run", "pause"))
+        f.setWeight(QFont.DemiBold)
         p.setFont(f)
+        fm = p.fontMetrics()
         p.setPen(fg)
-        p.drawText(QRect(x0, r.top() + 6, x1 - x0, 20), Qt.AlignLeft | Qt.AlignVCenter,
+        p.drawText(QRect(x0, r.top() + 11, x1 - x0, 20), Qt.AlignLeft | Qt.AlignVCenter,
                    fm.elidedText(j.name, Qt.ElideMiddle, x1 - x0))
         p.setFont(option.font)
         line2 = ""
         if j.info is not None and not j.info.error:
-            line2 = f"{J.fmt_tc(J.src_duration(j))} {P.fmt_size(j.info.size)}"
+            line2 = f"{J.fmt_tc(J.src_duration(j), False)}  ·  {P.fmt_size(j.info.size)}"
+            if j.info.video is not None:
+                line2 += "  ·  " + P.resolution_name(j.info.video.width, j.info.video.height)
+            elif j.info.of("audio"):
+                line2 += "  ·  " + P.codec_name(j.info.of("audio")[0])
             if j.joins:
                 line2 += f"  ⧉{len(j.joins) + 1}"
             if J.segments(j):
@@ -171,29 +192,30 @@ class TaskCard(QStyledItemDelegate):
             if j.ext:
                 line2 += f"  ＋{len(j.ext)}"
         p.setPen(mut)
-        p.drawText(QRect(x0, r.top() + 28, x1 - x0, 18), Qt.AlignLeft | Qt.AlignVCenter, line2)
-        bar = QRect(x0, r.top() + 52, x1 - x0, 6)
+        p.drawText(QRect(x0, r.top() + 32, x1 - x0, 18), Qt.AlignLeft | Qt.AlignVCenter,
+                   p.fontMetrics().elidedText(line2, Qt.ElideRight, x1 - x0))
+        bar = QRect(x0, r.top() + 58, x1 - x0, 4)
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(255, 255, 255, 70) if sel and not light_sel else
                    QColor(255, 255, 255) if light_sel else QColor(style.PANEL2))
-        p.drawRoundedRect(bar, 3, 3)
+        p.drawRoundedRect(bar, 2, 2)
         frac = 1.0 if j.status == "done" else j.progress if j.status in ("run", "pause") else 0.0
         if frac > 0:
             p.setBrush(QColor("#ffffff") if sel and not light_sel else
                        QColor(style.OK if j.status == "done" else style.ACCENT))
-            p.drawRoundedRect(QRect(bar.left(), bar.top(), max(4, int(bar.width() * frac)), bar.height()), 3, 3)
-        state = {"run": f"{t('s_run').upper()} {j.progress * 100:.1f}%", "pause": t("s_pause").upper(),
-                 "error": t("s_error").upper()}.get(j.status, t("s_" + j.status).upper())
+            p.drawRoundedRect(QRect(bar.left(), bar.top(), max(4, int(bar.width() * frac)), bar.height()), 2, 2)
+        state = t("s_" + j.status)
+        state = state[:1].upper() + state[1:]
         color = fg if sel else QColor({"error": style.ERR, "done": style.OK, "run": style.RUN}.get(j.status, style.MUTED))
         p.setPen(color)
-        p.drawText(QRect(x0, r.top() + 66, x1 - x0, 20), Qt.AlignLeft | Qt.AlignVCenter, state + ":")
-        right = ""
+        p.setBrush(color)
+        p.setPen(Qt.NoPen)
+        p.drawEllipse(QRect(x0, r.top() + 73, 7, 7))
+        p.setPen(color)
+        p.drawText(QRect(x0 + 13, r.top() + 66, x1 - x0 - 13, 20), Qt.AlignLeft | Qt.AlignVCenter, state)
+        right = f"{j.progress * 100:.1f}%" if j.status in ("run", "pause") else ""
         if j.status == "done" and j.out_size:
             right = P.fmt_size(j.out_size) + (f" · {len(j.parts)}×" if len(j.parts) > 1 else "")
-        elif j.info is not None and j.info.video is not None:
-            right = P.resolution_name(j.info.video.width, j.info.video.height)
-        elif j.info is not None and j.info.of("audio"):
-            right = P.codec_name(j.info.of("audio")[0])
         p.setPen(fg)
         p.drawText(QRect(x0, r.top() + 66, x1 - x0, 20), Qt.AlignRight | Qt.AlignVCenter, right)
         p.setPen(QPen(QColor(style.BORDER), 1))
@@ -280,9 +302,10 @@ class MainUI:
         self._build_dialogs()
         self._compact(self.side, 10)
         self._compact(self.bottom_right, 9)
-        for box, n in ((self.v_cont, 12), (self.preset_box, 16), (self.v_rc, 5), (self.v_speed_box, 6)):
+        for box, n in ((self.v_cont, 12), (self.preset_box, 22), (self.v_rc, 5), (self.v_speed_box, 6)):
             box.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
             box.setMinimumContentsLength(n)
+        self.trim_tab.bar.setVisible(False)                  # comes with the first task
         self._shortcuts()
         self.side_bar.setCurrentIndex(SIDE.index("streams"))
 
@@ -437,7 +460,7 @@ class MainUI:
         self.v_cont.currentIndexChanged.connect(lambda: self._set(None, "container", self.v_cont.currentData()))
         cl.addWidget(self.v_cont)
         cl.addWidget(ctl_button("fa6s.gear", t("format_options"), 15, lambda: self.format_dialog()))
-        self.preset_box = QComboBox()
+        self.preset_box = ElideBox()
         self.preset_box.activated.connect(self._preset_picked)
         cl.addSpacing(6)
         cl.addWidget(self.preset_box)
@@ -507,16 +530,31 @@ class MainUI:
         self.view.customContextMenuRequested.connect(self._queue_menu)
         self.view.itemDoubleClicked.connect(lambda it, _c: self._open_result(self._job_of(it)))
         lay.addWidget(self.view, 1)
-        self.empty = QLabel(t("empty_tasks"), self.view.viewport())
-        self.empty.setAlignment(Qt.AlignCenter)
-        self.empty.setWordWrap(True)
-        self.empty.setStyleSheet(f"color: {style.MUTED}; font-size: 10pt; padding: 16px;")
-        self.empty.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.empty = QWidget(self.view.viewport())
+        el = QVBoxLayout(self.empty)
+        el.setContentsMargins(20, 16, 20, 16)
+        el.setSpacing(12)
+        el.addStretch(1)
+        pic = QLabel()
+        pic.setPixmap(style.icon("fa6s.photo-film", style.MUTED).pixmap(44, 44))
+        pic.setAlignment(Qt.AlignCenter)
+        el.addWidget(pic)
+        lab = QLabel(t("empty_tasks"))
+        lab.setAlignment(Qt.AlignCenter)
+        lab.setWordWrap(True)
+        lab.setStyleSheet(f"color: {style.MUTED}; font-size: 10pt;")
+        el.addWidget(lab)
+        self.b_empty_add = text_button("fa6s.plus", t("add_files"), self.add_files_dialog, "primaryBtn")
+        el.addWidget(self.b_empty_add, 0, Qt.AlignHCenter)
+        keys = _hint(t("empty_keys"))
+        keys.setAlignment(Qt.AlignCenter)
+        el.addWidget(keys)
+        el.addStretch(1)
         self.view.viewport().installEventFilter(self)
         self.q_count = QLabel()
         self.q_count.setObjectName("hint")
-        self.q_count.setContentsMargins(10, 4, 10, 4)
-        lay.addWidget(self.q_count)
+        self.q_count.setContentsMargins(10, 0, 10, 0)
+        self.statusBar().addPermanentWidget(self.q_count)
         return w
 
     def _apply_task_view(self):
@@ -1192,6 +1230,8 @@ class MainUI:
             dl.setEnabled(ed)
             dl.valueChanged.connect(lambda x, kk=key: self.set_sub_sync(kk, delay=int(x)))
             line.addWidget(dl, 1)
+        fps.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        fps.setMinimumContentsLength(8)                     # the panel is narrow: the long text is elided
         line.addWidget(fps, 2)
         g.addWidget(QLabel(t("sync") + ":"), row, 0)
         g.addLayout(line, row, 1)

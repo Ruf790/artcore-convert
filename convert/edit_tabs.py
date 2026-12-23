@@ -605,16 +605,17 @@ class MetaTab(QWidget):
         lay.addWidget(box, 1)
         box = QGroupBox(t("md_tracks"))
         v = QVBoxLayout(box)
+        v.setContentsMargins(4, 8, 4, 6)                  # six columns in a narrow panel
         self.streams = _tree(["#", t("tr_track"), t("md_lang"), t("md_title"), t("md_default"), t("md_forced")],
                              (0, 1, 2, 4, 5))
         self.streams.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed |
                                      QAbstractItemView.SelectedClicked)
         h = self.streams.header()
         h.setMinimumSectionSize(30)
-        for c, mode in enumerate((QHeaderView.ResizeToContents, QHeaderView.Stretch, QHeaderView.Fixed,
+        for c, mode in enumerate((QHeaderView.ResizeToContents, QHeaderView.ResizeToContents, QHeaderView.Fixed,
                                   QHeaderView.Stretch, QHeaderView.ResizeToContents, QHeaderView.ResizeToContents)):
             h.setSectionResizeMode(c, mode)
-        self.streams.setColumnWidth(2, 168)
+        self.streams.setColumnWidth(2, 132)
         hi = self.streams.headerItem()
         hi.setToolTip(4, t("md_default_tip"))
         hi.setToolTip(5, t("md_forced_tip"))
@@ -751,7 +752,8 @@ class MetaTab(QWidget):
         for s, kind in rows:
             m = j.smeta(s)
             line = {"video": P.video_line, "audio": P.audio_line, "subtitle": P.sub_line}[kind](s)
-            it = QTreeWidgetItem(self.streams, [str(s.index), line, "", m.get("title", s.title)])
+            short = P.codec_name(s) + (" " + line.split(" · ")[1] if kind != "subtitle" and " · " in line else "")
+            it = QTreeWidgetItem(self.streams, [str(s.index), short, "", m.get("title", s.title)])
             it.setData(0, Qt.UserRole, s.index)
             it.setToolTip(1, line)
             it.setIcon(1, style.icon({"video": "fa6s.film", "audio": "fa6s.volume-high",
