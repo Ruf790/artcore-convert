@@ -266,6 +266,7 @@ def selftest() -> int:
         selftest_21(win, app, wide, tmp, lines)
         selftest_23(tmp, lines)
         selftest_27(win, app, tmp, lines)
+        selftest_28(tmp, lines)
         win.close()
         with open(out, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
@@ -684,6 +685,28 @@ def selftest_27(win, app, tmp: str, lines: list) -> None:
     if getattr(pv, "ctx", None) is not None and abs(pv.dur - 1) > 0.15:
         raise RuntimeError(f"2.7: the preview of the pictures: {pv.dur} s")
     win.jobs.remove(j)
+
+
+def selftest_28(tmp: str, lines: list) -> None:
+    """2.8 in the built exe, with its own ffmpeg: the sound tracks in a new order, their flags kept and set."""
+    from . import encoders as E, ff, probe
+    from . import job as J
+    src, out = os.path.join(tmp, "src28.mkv"), os.path.join(tmp, "out28.mkv")
+    r = ff.run([ff.ffmpeg(), "-hide_banner", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=2",
+                "-f", "lavfi", "-i", "sine=d=2", "-map", "0", "-map", "1", "-map", "1", "-c:v", "libx264", "-preset",
+                "ultrafast", "-c:a", "aac", "-metadata:s:a:0", "language=rus", "-metadata:s:a:1", "language=eng",
+                "-disposition:a:0", "default", "-disposition:a:1", "original", src], 60)
+    if r.returncode != 0:
+        raise RuntimeError("2.8: making the clip failed: " + r.stderr[-300:])
+    j = J.Job(src=src, settings=J.merged({"container": "mkv", "video": {"mode": "copy"}, "audio": {"codec": "copy"}}))
+    j.info = probe.probe(src)
+    J.set_order(j, "audio", ["2", "1"])
+    j.meta["streams"] = {"1": {"visual": True}}
+    r = ff.run(J.build_args(j, ff.ffmpeg(), out, E.Available({"x264": True}), False), 60)
+    got = [(s.lang, s.default, *s.flags) for s in probe.probe(out).of("audio")]
+    lines.append(f"2.8 order and flags: {got}")
+    if r.returncode != 0 or got != [("eng", False, "original"), ("rus", True, "visual_impaired")]:
+        raise RuntimeError(f"2.8: the tracks came out as {got} {r.stderr[-300:]}")
 
 
 def selftest_21(win, app, wide: str, tmp: str, lines: list) -> None:
