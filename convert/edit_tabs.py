@@ -3,11 +3,11 @@ title and flags of every track) and Chapters. Each one edits a single task; `cha
 from __future__ import annotations
 import os
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QComboBox, QDoubleSpinBox, QGroupBox,
-                               QHBoxLayout, QHeaderView, QLabel, QLineEdit, QRadioButton, QSizePolicy,
-                               QStackedLayout, QStyledItemDelegate, QToolButton, QTreeWidget, QTreeWidgetItem,
+                               QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QRadioButton, QSizePolicy,
+                               QStackedLayout, QStyle, QStyledItemDelegate, QStyleOptionComboBox, QStylePainter, QToolButton, QTreeWidget, QTreeWidgetItem,
                                QVBoxLayout, QWidget)
 
 from . import encoders as E
@@ -45,8 +45,49 @@ class _ReadOnly(QStyledItemDelegate):
         return None
 
 
-def _tree(headers: list[str], read_only: tuple = ()) -> QTreeWidget:
-    v = QTreeWidget()
+class _LangBox(QComboBox):
+    """Closed it shows the code only («rus»): seven columns stand in a narrow panel; the list has the whole names."""
+    def paintEvent(self, _e):
+        p = QStylePainter(self)
+        o = QStyleOptionComboBox()
+        self.initStyleOption(o)
+        o.currentText = str(self.currentData() or o.currentText)
+        p.drawComplexControl(QStyle.CC_ComboBox, o)
+        p.drawControl(QStyle.CE_ComboBoxLabel, o)
+
+    def showPopup(self):
+        self.view().setMinimumWidth(190)
+        super().showPopup()
+
+
+class _TrackTree(QTreeWidget):
+    """2.8: the tracks of the result; a dragged one is put before another by the tab, not by Qt."""
+    moved = Signal(int, int)                             # the row, the row it goes before
+
+    def __init__(self):
+        super().__init__()
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.setDropIndicatorShown(True)
+        self.setDragDropMode(QAbstractItemView.InternalMove)
+        self.setSelectionMode(QAbstractItemView.SingleSelection)
+
+    def dropEvent(self, e):
+        it, at = self.currentItem(), self.itemAt(e.position().toPoint())
+        to = self.topLevelItemCount()
+        if at is not None:
+            r = self.visualItemRect(at)
+            to = self.indexOfTopLevelItem(at) + (e.position().y() > r.center().y())
+        self.setState(QAbstractItemView.NoState)
+        e.setDropAction(Qt.IgnoreAction)                 # Qt itself must not move the row: it has a combo box in it
+        e.accept()
+        if it is not None:
+            row = self.indexOfTopLevelItem(it)
+            QTimer.singleShot(0, lambda: self.moved.emit(row, to))
+
+
+def _tree(headers: list[str], read_only: tuple = (), v: QTreeWidget | None = None) -> QTreeWidget:
+    v = v or QTreeWidget()
     v.setObjectName("playlist")
     v.setColumnCount(len(headers))
     v.setHeaderLabels(headers)
@@ -606,24 +647,39 @@ class MetaTab(QWidget):
         box = QGroupBox(t("md_tracks"))
         v = QVBoxLayout(box)
         v.setContentsMargins(4, 8, 4, 6)                  # six columns in a narrow panel
-        self.streams = _tree(["#", t("tr_track"), t("md_lang"), t("md_title"), t("md_default"), t("md_forced")],
-                             (0, 1, 2, 4, 5))
+        self.streams = _tree(["#", t("tr_track"), t("md_lang"), t("md_title"), t("md_default"), t("md_forced"),
+                              t("md_more")], (0, 1, 2, 4, 5, 6), _TrackTree())
+        self.streams.moved.connect(self._move_row)
         self.streams.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed |
                                      QAbstractItemView.SelectedClicked)
         h = self.streams.header()
         h.setMinimumSectionSize(30)
-        for c, mode in enumerate((QHeaderView.ResizeToContents, QHeaderView.ResizeToContents, QHeaderView.Fixed,
-                                  QHeaderView.Stretch, QHeaderView.ResizeToContents, QHeaderView.ResizeToContents)):
+        for c, mode in enumerate((QHeaderView.ResizeToContents, QHeaderView.Interactive, QHeaderView.Fixed,
+                                  QHeaderView.Stretch, QHeaderView.ResizeToContents, QHeaderView.ResizeToContents,
+                                  QHeaderView.Fixed)):
             h.setSectionResizeMode(c, mode)
-        self.streams.setColumnWidth(2, 132)
+        self.streams.setColumnWidth(1, 82)
+        self.streams.setColumnWidth(2, 60)
+        self.streams.setColumnWidth(6, 64)
+        h.setStretchLastSection(False)
         hi = self.streams.headerItem()
         hi.setToolTip(4, t("md_default_tip"))
         hi.setToolTip(5, t("md_forced_tip"))
+        hi.setToolTip(6, t("md_more_tip"))
         self.streams.itemChanged.connect(self._stream_edited)
-        self.streams.setMinimumHeight(120)
-        v.addWidget(self.streams)
-        v.addWidget(_hint(t("md_tracks_hint")))
-        lay.addWidget(box, 1)
+        self.streams.setMinimumHeight(230)
+        v.addWidget(self.streams, 1)
+        row = QHBoxLayout()                              # 2.8: the order
+        self.b_up = _btn("fa6s.arrow-up", t("md_up"), lambda: self._step(-1))
+        self.b_down = _btn("fa6s.arrow-down", t("md_down"), lambda: self._step(1))
+        self.b_order = _btn("fa6s.rotate-left", t("md_order_src"), self._order_source, t("md_order_src"))
+        for b in (self.b_up, self.b_down, self.b_order):
+            row.addWidget(b)
+        row.addStretch(1)
+        v.addLayout(row)
+        self.streams.currentItemChanged.connect(lambda *_a: self._order_state())
+        v.addWidget(_hint(t("md_order_hint") + " " + t("md_tracks_hint")))
+        lay.addWidget(box, 3)
         row = QHBoxLayout()                              # 2.3: like mkvpropedit — no new file
         self.b_inplace = _btn("fa6s.pen-to-square", t("pe_apply_tip"), lambda: self.apply_file.emit(), t("pe_apply"))
         row.addWidget(self.b_inplace)
@@ -645,7 +701,7 @@ class MetaTab(QWidget):
         if mkv and not exe:
             self.pe_hint.setText(t("pe_missing", PE.URL))
         elif exe:
-            self.pe_hint.setText(t("pe_hint"))
+            self.pe_hint.setText(t("pe_hint") + (" " + t("pe_order") if j.meta.get("order") else ""))
         else:
             self.pe_hint.setText("")
         self.pe_hint.setVisible(mkv)
@@ -669,6 +725,7 @@ class MetaTab(QWidget):
         finally:
             self._filling = False
             self._pe_state()
+            self._order_state()
 
     def _tags(self) -> dict:
         j = self.job
@@ -753,19 +810,23 @@ class MetaTab(QWidget):
             m = j.smeta(s)
             line = {"video": P.video_line, "audio": P.audio_line, "subtitle": P.sub_line}[kind](s)
             short = P.codec_name(s) + (" " + line.split(" · ")[1] if kind != "subtitle" and " · " in line else "")
-            it = QTreeWidgetItem(self.streams, [str(s.index), short, "", m.get("title", s.title)])
-            it.setData(0, Qt.UserRole, s.index)
+            n = J.ext_no(s)
+            it = QTreeWidgetItem(self.streams, [str(s.index) if n is None else f"+{n + 1}", short, "",
+                                                m.get("title", s.title)])
+            it.setData(0, Qt.UserRole, s.index if n is None else J.track_key(s))
+            it.setData(0, Qt.UserRole + 1, kind)
             it.setToolTip(1, line)
+            it.setToolTip(3, m.get("title", s.title))
             it.setIcon(1, style.icon({"video": "fa6s.film", "audio": "fa6s.volume-high",
                                       "subtitle": "fa6s.closed-captioning"}[kind], style.MUTED))
             it.setFlags(it.flags() | Qt.ItemIsEditable | Qt.ItemIsUserCheckable)
             if kind != "video":
                 it.setCheckState(4, Qt.Checked if m.get("default", s.default) else Qt.Unchecked)
                 it.setCheckState(5, Qt.Checked if m.get("forced", s.forced) else Qt.Unchecked)
-            it.setSizeHint(2, QSize(140, 30))
-            box = QComboBox()
+            it.setSizeHint(2, QSize(60, 30))
+            box = _LangBox()
             box.setMaxVisibleItems(16)
-            box.setStyleSheet("QComboBox { padding: 1px 8px; min-height: 0; }")
+            box.setStyleSheet("QComboBox { padding: 1px 2px 1px 6px; min-height: 0; }")
             for code in LANGS:
                 box.addItem(f"{code} — {t('lang_' + code)}", code)
             cur = m.get("lang", s.lang or "und")
@@ -777,11 +838,115 @@ class MetaTab(QWidget):
             box.setEnabled(self.editable)
             box.currentIndexChanged.connect(lambda _i, b=box, st=s: self._lang_changed(st, b))
             self.streams.setItemWidget(it, 2, box)
+            if kind != "video":
+                self.streams.setItemWidget(it, 6, self._flags_button(s, m))
 
-    def _stream_of(self, idx: int):
-        return next((s for s in self.job.info.streams if s.index == idx), None)
+    # 2.8: the other flags
+    def _flags_button(self, s, m: dict) -> QToolButton:
+        b = QToolButton()
+        b.setObjectName("trackFlags")
+        b.setAutoRaise(True)
+        b.setPopupMode(QToolButton.InstantPopup)
+        b.setEnabled(self.editable)
+        b.setFocusPolicy(Qt.NoFocus)
+        menu = QMenu(b)
+
+        def show():
+            on = [k for k in J.FLAGS if acts[k].isChecked()]
+            b.setText(", ".join(t("fs_" + k) for k in on[:1]) + (f" +{len(on) - 1}" if len(on) > 1 else "") or "—")
+            b.setToolTip(", ".join(t("fl_" + k) for k in on) or t("md_more_tip"))
+
+        def toggled(k, on):
+            show()
+            self._set_smeta(s, k, on, J.FLAGS[k][0] in s.flags)
+        acts = {}
+        for k, (disp, _p) in J.FLAGS.items():
+            a = menu.addAction(t("fl_" + k)[0].upper() + t("fl_" + k)[1:])
+            a.setCheckable(True)
+            a.setChecked(bool(m.get(k, disp in s.flags)))
+            a.toggled.connect(lambda on, kk=k: toggled(kk, on))
+            acts[k] = a
+        b.setMenu(menu)
+        show()
+        return b
+
+    # 2.8: the order
+    def _rows(self, kind: str) -> list[tuple[int, str]]:
+        """[(row, the track's key)] of the shown tracks of one kind."""
+        out = []
+        for i in range(self.streams.topLevelItemCount()):
+            it = self.streams.topLevelItem(i)
+            if it.data(0, Qt.UserRole + 1) == kind:
+                out.append((i, str(it.data(0, Qt.UserRole))))
+        return out
+
+    def _move_row(self, row: int, to: int):
+        """The track of `row` goes before the row `to`; it stays among the tracks of its own kind."""
+        it = self.streams.topLevelItem(row)
+        if it is None or self.job is None or not self.editable:
+            return
+        kind, key = it.data(0, Qt.UserRole + 1), str(it.data(0, Qt.UserRole))
+        rows = self._rows(kind)
+        if kind == "video" or len(rows) < 2:
+            return
+        keys = [k for _i, k in rows]
+        new = [k for i, k in rows if k != key and i < to] + [key] + [k for i, k in rows if k != key and i >= to]
+        if new == keys:
+            return
+        J.set_order(self.job, kind, new)
+        self._order_changed(key)
+
+    def _step(self, d: int):
+        row = self.streams.indexOfTopLevelItem(self.streams.currentItem()) if self.streams.currentItem() else -1
+        if row >= 0:
+            self._move_row(row, row + 2 if d > 0 else row - 1)
+
+    def _order_source(self):
+        if self.job is not None and self.job.meta.pop("order", None):
+            self._order_changed("")
+
+    def _order_changed(self, key: str):
+        self._filling = True
+        self.streams.clear()
+        self._fill_streams()
+        for i in range(self.streams.topLevelItemCount()):
+            if str(self.streams.topLevelItem(i).data(0, Qt.UserRole)) == key:
+                self.streams.setCurrentItem(self.streams.topLevelItem(i))
+        self._filling = False
+        self.changed.emit()
+        self._order_state()
+
+    def _order_state(self):
+        it = self.streams.currentItem()
+        rows = [i for i, _k in self._rows(it.data(0, Qt.UserRole + 1))] if it is not None else []
+        row = self.streams.indexOfTopLevelItem(it) if it is not None else -1
+        ok = self.editable and it is not None and it.data(0, Qt.UserRole + 1) != "video"
+        self.b_up.setEnabled(bool(ok and row > rows[0]))
+        self.b_down.setEnabled(bool(ok and row < rows[-1]))
+        self.b_order.setEnabled(bool(self.editable and self.job is not None and self.job.meta.get("order")))
+
+    def _stream_of(self, key):
+        """The stream of a row: its number in the source, or «x0» — an external track."""
+        if isinstance(key, str) and key.startswith("x"):
+            return next((s for _n, s in J.ext_streams(self.job) if J.track_key(s) == key), None)
+        return next((s for s in self.job.info.streams if s.index == int(key)), None)
 
     def _set_smeta(self, s, key: str, value, src_value):
+        n = J.ext_no(s)
+        if n is not None:                                # 2.8: an external track keeps its edits itself
+            e = self.job.ext[n]
+            fl = e.setdefault("flags", {})
+            if key in ("lang", "title"):
+                e[key] = value
+            elif key == "default":
+                e["default"] = bool(value)
+                fl.pop("default", None)
+                if src_value and not value:
+                    fl["default"] = False
+            else:
+                fl[key] = bool(value)
+            self.changed.emit()
+            return
         st = self.job.meta.setdefault("streams", {})
         m = st.setdefault(str(s.index), {})
         if value == src_value and key in ("lang", "title"):
@@ -804,7 +969,7 @@ class MetaTab(QWidget):
     def _stream_edited(self, it, col):
         if self._filling or self.job is None:
             return
-        s = self._stream_of(int(it.data(0, Qt.UserRole)))
+        s = self._stream_of(it.data(0, Qt.UserRole))
         if s is None:
             return
         if col == 3:
@@ -817,8 +982,8 @@ class MetaTab(QWidget):
                 self._filling = True
                 for i in range(self.streams.topLevelItemCount()):
                     other = self.streams.topLevelItem(i)
-                    o = self._stream_of(int(other.data(0, Qt.UserRole)))
-                    if o is not None and o is not s and o.kind == s.kind and other.checkState(4) == Qt.Checked:
+                    o = self._stream_of(other.data(0, Qt.UserRole))
+                    if o is not None and J.track_key(o) != J.track_key(s) and o.kind == s.kind and other.checkState(4) == Qt.Checked:
                         other.setCheckState(4, Qt.Unchecked)
                         self._set_smeta(o, "default", False, o.default)
                 self._filling = False

@@ -507,6 +507,24 @@ STRINGS = {
     "md_default_tip": ("По умолчанию: эту дорожку плеер включит сам", "Default: the track a player turns on by itself"),
     "md_forced_tip":  ("Принудительные: показываются всегда (надписи, перевод вставок)",
                        "Forced: always shown (signs, translated inserts)"),
+    "md_more":        ("Ещё", "More"),
+    "md_more_tip":    ("Для глухих, для слабовидящих, язык оригинала, комментарии",
+                       "For the hearing impaired, for the visually impaired, original language, commentary"),
+    "fl_hearing":     ("для глухих и слабослышащих", "for the hearing impaired"),
+    "fl_visual":      ("для слабовидящих", "for the visually impaired"),
+    "fl_original":    ("язык оригинала", "original language"),
+    "fl_comment":     ("комментарии", "commentary"),
+    "fs_hearing":     ("SDH", "SDH"),
+    "fs_visual":      ("Тифло", "AD"),
+    "fs_original":    ("Ориг.", "Orig."),
+    "fs_comment":     ("Комм.", "Comm."),
+    "md_up":          ("Дорожку выше", "Move the track up"),
+    "md_down":        ("Дорожку ниже", "Move the track down"),
+    "md_order_src":   ("Порядок как в исходнике", "The order as in the source"),
+    "md_order_hint":  ("Порядок меняется мышкой или стрелками: звук среди звука, субтитры среди субтитров.",
+                       "Drag the tracks or use the arrows to change the order: sound among sound, subtitles among subtitles."),
+    "pe_order":       ("Новый порядок дорожек так не записать — для него нужна перепаковка («Старт», видео — «Копировать»).",
+                       "A new track order can't be written this way — it needs a remux («Start» with the video copied)."),
     "md_tracks_hint": ("Двойной щелчок по названию — изменить. «Осн.» — дорожка по умолчанию, её плеер включит сам; "
                        "«Принуд.» — принудительные субтитры.",
                        "Double-click a title to change it. «Default» is the track a player turns on by itself; "
@@ -1147,10 +1165,10 @@ STRINGS = {
     "pe_apply":       ("Применить к файлу (без перепаковки)", "Apply to the file (no remux)"),
     "pe_apply_tip":   ("Записать название, язык, имена и флаги дорожек прямо в MKV — за секунду, без нового файла",
                        "Write the title, languages, track names and flags straight into the MKV — in a second, no new file"),
-    "pe_hint":        ("Можно сразу записать правки в сам MKV, как mkvpropedit: название фильма, язык, имя, "
-                       "«Осн.» и «Принуд.» дорожек.",
+    "pe_hint":        ("Можно сразу записать правки в сам MKV, как mkvpropedit: название фильма, язык, имя "
+                       "и флаги дорожек.",
                        "The edits can be written into the MKV itself, as mkvpropedit does: the film's title, the "
-                       "tracks' language, name, default and forced."),
+                       "tracks' language, name and flags."),
     "pe_missing":     ("Мгновенная правка MKV без перепаковки работает через mkvpropedit из "
                        "<a href='{0}'>MKVToolNix</a> — установите его или положите mkvpropedit.exe рядом с программой.",
                        "Instant MKV editing without a remux uses mkvpropedit of <a href='{0}'>MKVToolNix</a> — install "

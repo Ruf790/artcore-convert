@@ -1063,7 +1063,7 @@ class MainUI:
         from . import hardsub as HS
         burn = HS.choice(j)                                       # 2.0: the track burnt into the picture
         c = E.container(j.settings.get("container", "mkv"))
-        for s in j.info.of("audio") + j.info.of("subtitle"):
+        for s in J.ordered(j, "audio", j.info.of("audio")) + J.ordered(j, "subtitle", j.info.of("subtitle")):
             audio = s.kind == "audio"
             keep = s.index in (out_audio if audio else out_subs)
             cb = QCheckBox()
