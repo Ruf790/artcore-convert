@@ -1,5 +1,5 @@
 """2.3: instant edit of an MKV in place (mkvpropedit from MKVToolNix): the film's title and the tracks' language,
-name, default and forced flags — without writing the file again. mkvpropedit is looked for next to the program,
+name and flags — without writing the file again. mkvpropedit is looked for next to the program,
 in PATH and in Program Files\\MKVToolNix; without it the button is hidden and a hint says where to get it."""
 from __future__ import annotations
 
@@ -74,6 +74,9 @@ def changes(job: J.Job) -> list[str]:
             e += ["--set", f"flag-default={int(bool(m['default']))}"]
         if "forced" in m and bool(m["forced"]) != bool(s.forced):
             e += ["--set", f"flag-forced={int(bool(m['forced']))}"]
+        for k, (disp, prop) in J.FLAGS.items():                   # 2.8
+            if k in m and bool(m[k]) != (disp in s.flags):
+                e += ["--set", f"{prop}={int(bool(m[k]))}"]
         if e:
             out += ["--edit", sel[s.index]] + e
     return out

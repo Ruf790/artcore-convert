@@ -1720,7 +1720,7 @@ class MainWindow(MainUI, QMainWindow):
         if len(jobs) != 1 or n >= len(jobs[0].ext):
             return
         j = jobs[0]
-        j.ext.pop(n)
+        J.drop_ext(j, n)
         self._refresh(j)
         self._queue_changed()
         self._show_info(j)
@@ -2759,7 +2759,8 @@ class MainWindow(MainUI, QMainWindow):
             rows.append(f"<b>{t('ext_tracks')}</b>: " + ", ".join(
                 _esc(os.path.basename(e["path"])) + (f" ({e['lang']})" if e.get("lang") else "") +
                 (f" {int(e['delay']):+d} {t('ms')}" if e.get("delay") else "") for e in j.ext))
-        edits = [t(k) for k, on in (("i_meta_edited", j.meta.get("tags") is not None or bool(j.meta.get("streams"))),
+        edits = [t(k) for k, on in (("i_meta_edited", j.meta.get("tags") is not None or bool(j.meta.get("streams"))
+                                     or bool(j.meta.get("order"))),
                                     ("i_chap_edited", j.chapters is not None)) if on]
         if edits:
             rows.append(f"<span style='color:{style.MUTED}'>✎ " + ", ".join(edits) + "</span>")
@@ -2770,7 +2771,8 @@ class MainWindow(MainUI, QMainWindow):
 
         def track(s, line):
             extra = " · ".join(x for x in (s.lang_label(), _esc(s.title), t("i_default") if s.default else "",
-                                           t("i_forced") if s.forced else "") if x)
+                                           t("i_forced") if s.forced else "",
+                                           *(t("fl_" + k) for k, (d, _p) in J.FLAGS.items() if d in s.flags)) if x)
             return f"#{s.index} {_esc(line)}" + (f" <span style='color:{mut}'>· {extra}</span>" if extra else "")
         for kind, title, fn in (("video", "i_video", P.video_line), ("audio", "i_audio", P.audio_line),
                                 ("subtitle", "i_subs", P.sub_line)):

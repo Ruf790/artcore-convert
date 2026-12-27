@@ -57,6 +57,7 @@ class Stream:
     dv_compat: int = 0              # its base layer: 1 = HDR10, 2 = SDR, 4 = HLG, 0 = none (profile 5)
     hdr10plus: bool = False         # 1.8: HDR10+ dynamic metadata in the frames
     tag: int = 0                    # 1.9: the codec tag (a Blu-ray's stream type: 0x86 = DTS-HD MA, 0x85 = HRA)
+    flags: list = field(default_factory=list)   # 2.8: the other dispositions (hearing_impaired, original, comment …)
     filename: str = ""              # 2.0: an attachment's file name (fonts of ASS subtitles in MKV)
     mime: str = ""
     att_size: int = 0               # 2.3: an attachment's size in bytes
@@ -108,6 +109,9 @@ def _dv(st: dict) -> bool:
     return tag in ("dvh1", "dvhe", "dav1", "dva1")
 
 
+NOT_FLAGS = ("default", "forced", "attached_pic", "timed_thumbnails", "still_image", "multilayer")
+
+
 def parse(path: str, j: dict) -> MediaInfo:
     fmt = j.get("format") or {}
     tags = {k.lower(): v for k, v in (fmt.get("tags") or {}).items()}
@@ -125,7 +129,8 @@ def parse(path: str, j: dict) -> MediaInfo:
         s = Stream(index=int(st.get("index", 0)), kind=kind, codec=st.get("codec_name", "") or "",
                    profile=st.get("profile", "") or "", lang=stags.get("language", ""), title=stags.get("title", ""),
                    default=bool(disp.get("default")), forced=bool(disp.get("forced")),
-                   bitrate=int(_num(st.get("bit_rate") or stags.get("bps") or stags.get("bps-eng"))))
+                   bitrate=int(_num(st.get("bit_rate") or stags.get("bps") or stags.get("bps-eng"))),
+                   flags=[k for k, on in disp.items() if on and k not in NOT_FLAGS])
         if kind == "video":
             s.cover = bool(disp.get("attached_pic")) or s.codec in ("mjpeg", "png", "bmp") and not _rate(st.get("avg_frame_rate", "0"))
             s.width, s.height = int(st.get("width") or 0), int(st.get("height") or 0)

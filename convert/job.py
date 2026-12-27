@@ -256,7 +256,7 @@ class Job:
         n = ext_no(s)
         if n is not None:
             e = self.ext[n] if n < len(self.ext) else {}
-            m = {k: e[k] for k in ("lang", "title") if e.get(k)}
+            m = {k: e[k] for k in ("lang", "title") if e.get(k)} | dict(e.get("flags") or {})
             if e.get("default"):
                 m["default"] = True
             return m
@@ -265,11 +265,11 @@ class Job:
     @property
     def edited(self) -> bool:
         return bool(self.trim or self.chapters is not None or self.meta.get("tags") is not None
-                    or any(self.meta.get("streams") or {}))
+                    or any(self.meta.get("streams") or {}) or any((self.meta.get("order") or {}).values()))
 
 
 EXT_KEYS = {"path": "", "kind": "audio", "delay": 0, "lang": "", "title": "", "codec": "", "kbps": 0,
-            "default": False, "burn": "", "scale": 1.0}   # 2.5: scale — a subtitle's stretch (new = scale·t + delay)         # 2.0: burn: "" | all | forced — an outside subtitle burnt in
+            "default": False, "burn": "", "scale": 1.0, "flags": {}}   # 2.5: scale — a subtitle's stretch (new = scale·t + delay)         # 2.0: burn: "" | all | forced — an outside subtitle burnt in
 EXT_AUDIO = (".ac3", ".eac3", ".dts", ".aac", ".m4a", ".mka", ".mp3", ".flac", ".wav", ".opus", ".ogg", ".thd",
              ".mp2", ".wv", ".ape")
 EXT_SUBS = (".srt", ".ass", ".ssa", ".sup", ".vtt", ".sub", ".idx", ".mks")
@@ -278,6 +278,7 @@ EXT_SUBS = (".srt", ".ass", ".ssa", ".sup", ".vtt", ".sub", ".idx", ".mks")
 def clean_ext(e: dict) -> dict:
     out = {k: type(v)(e.get(k, v)) if e.get(k) is not None else v for k, v in EXT_KEYS.items()}
     out["kind"] = "subtitle" if out["kind"] == "subtitle" else "audio"
+    out["flags"] = {k: bool(x) for k, x in out["flags"].items()}             # 2.8: a dict of its own
     return out
 
 
@@ -393,6 +394,67 @@ def ext_streams(job: Job) -> list[tuple[int, Stream]]:
             s.ext = n
             out.append((n, s))
     return out
+
+
+# ── 2.8: the order and the flags of the tracks ────────────────
+# our key → (ffmpeg's disposition, mkvpropedit's property)
+FLAGS = {"hearing": ("hearing_impaired", "flag-hearing-impaired"), "visual": ("visual_impaired", "flag-visual-impaired"),
+         "original": ("original", "flag-original"), "comment": ("comment", "flag-commentary")}
+
+
+def track_key(s: Stream) -> str:
+    """«3» — stream 3 of the source, «x0» — the first external track."""
+    n = ext_no(s)
+    return str(s.index) if n is None else f"x{n}"
+
+
+def kind_tracks(job: Job, kind: str) -> list[Stream]:
+    """All sound / subtitle tracks of the task in their natural order: the source's own, then the external ones."""
+    return (job.info.of(kind) if job.info is not None else []) + \
+        [s for n, s in ext_streams(job) if job.ext[n].get("kind", "audio") == kind]
+
+
+def ordered(job: Job, kind: str, streams: list, key=lambda s: s) -> list:
+    """The streams (or anything key() finds a stream in) in the user's order; tracks without a place go last."""
+    order = (job.meta.get("order") or {}).get(kind) or []
+    if not order:
+        return list(streams)
+    place = {k: i for i, k in enumerate(order)}
+    return sorted(streams, key=lambda x: place.get(track_key(key(x)), len(place)))
+
+
+def set_order(job: Job, kind: str, keys: list[str]) -> None:
+    """keys: the tracks of the result in their new order; those left out of the result keep a place after them."""
+    natural = [track_key(s) for s in kind_tracks(job, kind)]
+    now = [track_key(s) for s in ordered(job, kind, kind_tracks(job, kind))]
+    new = [k for k in keys if k in natural] + [k for k in now if k not in keys]
+    orders = dict(job.meta.get("order") or {})
+    orders.pop(kind, None)
+    if new != natural:
+        orders[kind] = new
+    if orders:
+        job.meta["order"] = orders
+    else:
+        job.meta.pop("order", None)
+
+
+def drop_ext(job: Job, n: int) -> None:
+    """Take external track n away; the ones after it move up, in the order too."""
+    job.ext.pop(n)
+    for kind, keys in list((job.meta.get("order") or {}).items()):
+        left = [k for k in keys if k != f"x{n}"]
+        set_order(job, kind, [f"x{int(k[1:]) - 1}" if k.startswith("x") and int(k[1:]) > n else k for k in left])
+
+
+def dispositions(s: Stream, m: dict, default: bool, forced: bool) -> str:
+    """Everything -disposition is to set: it replaces all the flags, so the untouched ones are named too."""
+    on = set(s.flags)
+    for k, (name, _p) in FLAGS.items():
+        if k in m:
+            (on.add if m[k] else on.discard)(name)
+    if m.get("original"):
+        on.discard("dub")
+    return "+".join((["default"] if default else []) + (["forced"] if forced else []) + sorted(on)) or "0"
 
 
 # ── time codes ───────────────────────────────────────────────
@@ -705,11 +767,17 @@ def plan(job: Job) -> dict:
 
     def takes(name: str) -> bool:
         return c.takes_audio(name) and FM.takes_audio(st, name)
+    only = None                                                   # 2.8: one track fits: the first in the user's order
+    if c.one_audio and (job.meta.get("order") or {}).get("audio"):
+        fit = [s for s in kind_tracks(job, "audio") if ext_no(s) is not None or job.track(s).get("keep", s in audios)]
+        only = track_key(ordered(job, "audio", fit)[0]) if fit else None
+        if len(fit) > 1:
+            w.append("w_one_audio")
     for s in info.of("audio"):
         if (c.audio is not None and not c.audio) or mute:
             break
         t = job.track(s)
-        if not t.get("keep", s in audios):
+        if not t.get("keep", s in audios) or (only is not None and track_key(s) != only):
             continue
         if c.one_audio and out["audio"]:
             w.append("w_one_audio")
@@ -741,7 +809,8 @@ def plan(job: Job) -> dict:
     # 1.4: external sound — after the source's own tracks; cut / joined: trimmed by filters, so encoded
     segs = segments(job)
     for n, s in ext_streams(job):
-        if job.ext[n].get("kind") != "audio" or (c.audio is not None and not c.audio) or mute:
+        if job.ext[n].get("kind") != "audio" or (c.audio is not None and not c.audio) or mute or \
+                (only is not None and track_key(s) != only):
             continue
         if c.one_audio and out["audio"]:
             w.append("w_one_audio")
@@ -762,6 +831,7 @@ def plan(job: Job) -> dict:
                 out["same_rate"].add(("ext", n))
             w.append("w_ext_reencoded" if segs else "w_audio_reencoded")
         out["audio"].append((s, codec))
+    out["audio"] = ordered(job, "audio", out["audio"], lambda x: x[0])       # 2.8
     most = int(FM.of(st).get("max_audio", 0) or 0)                 # 1.5: the format's most sound tracks
     if most and len(out["audio"]) > most:
         out["audio"] = out["audio"][:most]
@@ -824,6 +894,7 @@ def plan(job: Job) -> dict:
             out["subs"].append((s, "copy" if s.codec == c.subs else c.subs))
         else:
             w.append("w_bitmap_subs")
+    out["subs"] = ordered(job, "subtitle", out["subs"], lambda x: x[0])      # 2.8
     if segments(job) and vcfg.get("mode") == "copy" and out["video"]:
         w.append("w_trim_copy")
     if out["video"] and vcfg.get("mode") not in ("copy", "none"):        # 1.8: Dolby Vision / HDR10+
@@ -1958,7 +2029,7 @@ def build_args(job: Job, ffmpeg: str, out_path: str, av: E.Available, hw_decode:
         elif en is not None:
             args += ["-map", f"{ext_in[en]}:{s.index}"]
         elif joined:
-            lab = a_labels[n]
+            lab = a_labels[sum(ext_no(x) is None for x, _c in p["audio"][:n])]     # the concat has the source's own only
             if af:
                 graph.append(f"{lab}{','.join(af)}[ao{n}]")
                 lab = f"[ao{n}]"
@@ -2008,7 +2079,7 @@ def build_args(job: Job, ffmpeg: str, out_path: str, av: E.Available, hw_decode:
     if not side and mode == "main":
         src_in = meta_in if (not pcs or not joined and len(pcs) > 1 or pcs[0][0] == 0) else None
         args += attach_args(job, src_in)                          # 2.3: fonts and other attachments
-    args += meta_args(job, p, joined, meta_on)
+    args += meta_args(job, p, joined, meta_on, bare="concat" in args[:args.index("-map_metadata")])
     args += ["-dn", "-max_muxing_queue_size", "4096"]
     args += FM.mux_args(st, cont)                                 # 1.5: the container options
     if job.images and ext_in and p["video"]:                      # 2.7: a song under pictures ends with them
@@ -2202,9 +2273,10 @@ def size_times(ffprobe: str, path: str, size_mb: float) -> list[float]:
     return [round(x - t0, 3) for x in cut_times(pk, int(float(size_mb) * 1024 * 1024)) if x - t0 > 0.01]
 
 
-def meta_args(job: Job, p: dict, joined: bool, meta_on: bool) -> list[str]:
+def meta_args(job: Job, p: dict, joined: bool, meta_on: bool, bare: bool = False) -> list[str]:
     """-metadata / -disposition: the edited file tags; per stream the language, title and flags — the edited
-    ones, and all of them for streams out of the concat filter (those carry no metadata of their own)."""
+    ones, and all of them for streams out of the concat filter (those carry no metadata of their own).
+    bare (2.8): input 0 is the concat demuxer — it passes the languages and titles on, but not the flags."""
     out: list[str] = []
     tags = job.meta.get("tags")
     if tags is not None:
@@ -2216,7 +2288,7 @@ def meta_args(job: Job, p: dict, joined: bool, meta_on: bool) -> list[str]:
                 out += ["-metadata", f"{str(k).strip()}={val}"]
     kinds = (("v", p["video"]), ("a", [s for s, _ in p["audio"]]), ("s", [s for s, _ in p["subs"]]))
     for spec, streams in kinds:
-        edited_flags = any(("default" in job.smeta(s) or "forced" in job.smeta(s)) for s in streams)
+        edited_flags = any(k in job.smeta(s) for s in streams for k in ("default", "forced", *FLAGS))
         ext_default = any(ext_no(s) is not None and job.smeta(s).get("default") for s in streams)
         for n, s in enumerate(streams):
             m = job.smeta(s)
@@ -2226,10 +2298,10 @@ def meta_args(job: Job, p: dict, joined: bool, meta_on: bool) -> list[str]:
                     out += [f"-metadata:s:{spec}:{n}", f"{'language' if key == 'lang' else 'title'}={m[key]}"]
                 elif from_graph and src_val and meta_on:
                     out += [f"-metadata:s:{spec}:{n}", f"{'language' if key == 'lang' else 'title'}={src_val}"]
-            if edited_flags or (from_graph and (s.default or s.forced)):
+            if edited_flags or ((from_graph or bare and ext_no(s) is None) and (s.default or s.forced or s.flags)):
                 d = m.get("default", False if ext_default else s.default)
                 f = m.get("forced", s.forced)
-                out += [f"-disposition:{spec}:{n}", "+".join(x for x, on in (("default", d), ("forced", f)) if on) or "0"]
+                out += [f"-disposition:{spec}:{n}", dispositions(s, m, bool(d), bool(f))]
     return out
 
 
@@ -2377,13 +2449,19 @@ def apply_from(src: Job, dst: Job, parts=("settings", "tracks")) -> list[str]:
             to = where.get(a.get(int(key)) if str(key).isdigit() else None)
             if to is not None:
                 smeta[str(to)] = copy.deepcopy(val)
-        old = (dst.tracks, dst.meta.get("streams"))
+        old = (dst.tracks, dst.meta.get("streams"), dst.meta.get("order"))
+        order = {}                                                  # 2.8: the order by the places, not the numbers
+        for kind, keys in (src.meta.get("order") or {}).items():
+            order[kind] = [str(where[a[int(k)]]) for k in keys if k.isdigit() and a.get(int(k)) in where]
         dst.tracks = tracks
         if smeta:
             dst.meta["streams"] = smeta
         else:
             dst.meta.pop("streams", None)
-        if (dst.tracks, dst.meta.get("streams")) != old:
+        dst.meta.pop("order", None)
+        for kind, keys in order.items():
+            set_order(dst, kind, keys)
+        if (dst.tracks, dst.meta.get("streams"), dst.meta.get("order")) != old:
             done.append("tracks")
     if "trim" in parts:
         end = src_duration(dst) or 0.0
