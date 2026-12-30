@@ -116,10 +116,17 @@ def _video_widget_class():
             def get_proc_address(_, name):
                 addr = ctx.getProcAddress(name.decode() if isinstance(name, bytes) else name)
                 return int(addr) if addr else 0
+            # 2.8.1: Qt may start the widget again with a new OpenGL context; mpv allows one render context at a time,
+            # so the old one goes first (an exception from here would take the whole program down)
+            self._free_ctx()
             self._gpa = self._mpv.MpvGlGetProcAddressFn(get_proc_address)
-            self.ctx = self._mpv.MpvRenderContext(self.player, "opengl",
-                                                  opengl_init_params={"get_proc_address": self._gpa})
-            self.ctx.update_cb = self._on_update
+            try:
+                self.ctx = self._mpv.MpvRenderContext(self.player, "opengl",
+                                                      opengl_init_params={"get_proc_address": self._gpa})
+                self.ctx.update_cb = self._on_update
+            except Exception:                  # no picture: the tab falls back to still frames
+                self._free_ctx()
+                return
             self.ready.emit()
 
         def _on_update(self):
@@ -146,16 +153,25 @@ def _video_widget_class():
                 except Exception:
                     pass
 
+        def _free_ctx(self):
+            if self.ctx is None:
+                return
+            # 2.8.1: python-mpv drops the old callback before mpv has let go of it, and mpv's thread may be
+            # calling it right then (a crash on closing) — hold it until the context is freed
+            held = getattr(self.ctx, "_update_fn_wrapper", None)
+            try:
+                self.ctx.update_cb = None
+                self.ctx.free()
+            except Exception:
+                pass
+            del held
+            self.ctx = None
+
         def shutdown(self):
             """Free the render context before mpv itself is terminated (with the GL context current)."""
             if self.ctx is not None:
                 self.makeCurrent()
-                try:
-                    self.ctx.update_cb = None
-                    self.ctx.free()
-                except Exception:
-                    pass
-                self.ctx = None
+                self._free_ctx()
                 self.doneCurrent()
     return VideoWidget
 
@@ -211,6 +227,17 @@ class MpvView(QWidget):
         self.ctx = self.gl.ctx
         if self._pending:
             QTimer.singleShot(0, lambda: self.load(self._pending, self._pending_start))
+        elif self.path:                      # 2.8.1: started again: mpv closed the file with the old context
+            path, at, playing = self.path, self._start_at or self.pos, not self.is_paused
+            self.path = ""
+            QTimer.singleShot(0, lambda: self._reopen(path, at, playing))
+
+    def _reopen(self, path: str, at: float, playing: bool):
+        if self.dead or self.path or self._pending:          # another file was opened meanwhile
+            return
+        self.load(path, at)
+        if playing:
+            self.player.pause = False
 
     def _on_prop(self, name: str, v):
         if name == "time-pos" and v is not None:
