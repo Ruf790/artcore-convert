@@ -177,3 +177,19 @@ def test_menu_and_dialog(qapp, film, data_dir):
     assert d.note.text()
     d.reject()
     w.close()
+
+
+@pytest.mark.parametrize("sp,cuts", [({"seconds": 10, "tail": "keep"}, [10, 20, 30, 40, 50, 60]),
+                                           ({"mode": "time", "minutes": 1 / 6}, None)])
+@pytest.mark.parametrize("cont", ["mp4", "mkv"])
+def test_every_cut_is_made_with_30_fps(tmp_path, sp, cuts, cont):
+    """2.8.1: at 30 fps the clips came out 10, 18.3, 10, 1.7 s … — the cuts at 20 s and 30 s were skipped."""
+    src, out = str(tmp_path / "reel.mp4"), str(tmp_path / f"a.{cont}")
+    mk("-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=68.3", "-f", "lavfi", "-i", "sine=f=440:d=68.3:r=48000",
+       "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", src)
+    j = _job(src, sp, container=cont, video={"encoder": "x264", "speed": 3})
+    subprocess.run(J.build_args(j, "ffmpeg", out, AV, False), capture_output=True, check=True)
+    r = subprocess.run(J.split_args(j, "ffmpeg", out, cuts), capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-800:]
+    n = [_frames(p) for p in J.split_parts(out)]
+    assert n[:-1] == [300] * 6 and sum(n) == 2049, n
