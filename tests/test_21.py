@@ -646,3 +646,58 @@ def test_fill_after_auto_crop_keeps_the_shape(circles, av, tmp_path):
     s = probe_v(out)
     assert (s["width"], s["height"]) == (1550, 872) and s["sample_aspect_ratio"] == "1:1"
     assert _round(out) == circle_box(circles["wide"])                    # the very circle of the source, 1:1
+
+
+def test_closing_keeps_the_frame_callback_until_mpv_lets_go(qapp):
+    """2.8.1: mpv's thread may call the old callback while it is being replaced: freed too early, it crashed."""
+    import weakref
+    seen = []
+
+    class Fn:
+        pass
+
+    class Ctx:                                       # what python-mpv's MpvRenderContext does, step by step
+        def __init__(self):
+            object.__setattr__(self, "_update_fn_wrapper", Fn())
+            object.__setattr__(self, "old", weakref.ref(self._update_fn_wrapper))
+
+        def __setattr__(self, name, value):
+            assert name == "update_cb" and value is None
+            object.__setattr__(self, "_update_fn_wrapper", Fn())
+            seen.append(self.old() is not None)
+
+        def free(self):
+            seen.append(self.old() is not None)
+
+    v = mpvview._video_widget_class()(None, None)
+    v.ctx = Ctx()
+    v.shutdown()
+    assert seen == [True, True] and v.ctx is None
+    v.deleteLater()
+
+
+def test_picture_comes_back_with_a_new_opengl_context(qapp, wide, data_dir):
+    """2.8.1: Qt starts the picture again (a new OpenGL context): no exception, the video goes on."""
+    mod = mpvview.load_mpv()
+    if mod is None:
+        pytest.skip("no libmpv")
+    v = mpvview.MpvView(mod)
+    v.resize(320, 180)
+    v.show()
+    v.load(wide)
+    if not pump(qapp, 10, lambda: v.dur > 0 and _shown(v)):
+        v.shutdown()
+        pytest.skip("no OpenGL picture here")
+    v.seek(1.0)
+    assert pump(qapp, 10, lambda: abs(v.pos - 1.0) < 0.1 and not v.seeking)
+    first = v.gl.ctx
+    v.gl.makeCurrent()
+    v.gl.initializeGL()
+    v.gl.doneCurrent()
+    assert v.gl.ctx is not None and v.gl.ctx is not first
+    v.gl.update()
+    assert pump(qapp, 10, lambda: v.path == wide and _shown(v) == (1920, 1080) and not v.seeking)
+    assert pump(qapp, 10, lambda: abs(v.pos - 1.0) < 0.1) and v.is_paused         # the same place
+    v.shutdown()
+    v.close()
+    v.deleteLater()
