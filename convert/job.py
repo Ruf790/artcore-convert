@@ -2189,9 +2189,12 @@ def split_args(job: Job, ffmpeg: str, src: str, times: list[float] | None = None
             "-i", src, "-map", "0", "-c", "copy", "-map_metadata", "0", "-f", "segment", "-segment_format", c.fmt,
             "-segment_start_number", "1", "-reset_timestamps", "1"]
     if times is not None:
-        args += ["-segment_times", ",".join(f"{max(0.0, x - 0.0005):.3f}" for x in times) or "1e9"]
+        args += ["-segment_times", ",".join(f"{x:.3f}" for x in times) or "1e9"]
     else:
         args += ["-segment_time", f"{float(sp.get('minutes', 20)) * 60:g}"]
+    # 2.8.1: a keyframe a hair before the time still counts — without it ffmpeg skipped the cuts at 20 s, 30 s …
+    # and went on to the encoder's next keyframe
+    args += ["-segment_time_delta", "0.01"]
     if c.fmt in ("mp4", "mov"):
         args += ["-segment_format_options", "movflags=+faststart"]
     return args + [split_pattern(src, len(times) + 1 if times else 0)]
